@@ -8,10 +8,10 @@ build = "build.rs"
 [dependencies]
 png = "0.18"
 image-webp = "0.2"
-jpeg-encoder = { path = "vendor/jpeg-encoder-0.7.1" }
+jpeg-encoder = "0.7.1"
 
 [build-dependencies]
-winres = { path = "vendor/winres-0.1.12" }
+winres = "0.1.12"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

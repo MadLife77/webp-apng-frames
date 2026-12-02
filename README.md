@@ -54,12 +54,15 @@ GUI 暂不展示这些参数（解码器已合成完整画布），是后续「�
 
 ## 构建说明
 
-crates.io 在部分网络环境不可达，依赖已随仓库提供在 `vendor/`，并通过
-`.cargo/config.toml` 的 `[patch.crates-io]` 指向本地路径，可离线构建：
+依赖全部随仓库提供在 `vendor/`（`cargo vendor` 生成，含校验文件），通过
+`.cargo/config.toml` 的 source 替换指向本地目录，可在**完全离线**的环境构建：
 
 ```bash
 cargo build --release --offline
 ```
+
+> 用 source 替换而非 `[patch.crates-io]`，是因为同名多版本依赖只有 source 替换能处理
+> （`png` 需要 `miniz_oxide 0.8.9`，`flate2` 需要 `0.9.1`）。
 
 Windows 资源（图标 `resources/app.ico`、版本 v1.0）由 `build.rs` + `winres`
 在编译期嵌入；`resources/app.ico` 由 `icon_src.png` 经 `make_ico.py` 生成

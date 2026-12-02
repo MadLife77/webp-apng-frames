@@ -1,4 +1,9 @@
-[patch.crates-io]
-image-webp = { path = "vendor/image-webp-0.2.5" }
-byteorder-lite = { path = "vendor/byteorder-lite-0.1.0" }
-quick-error = { path = "vendor/quick-error-2.0.1" }
+# 依赖全部随仓库提供在 vendor/，用 source 替换 crates.io。
+# 这样在完全离线的机器 / CI 上也能构建（source 替换天然支持同名多版本，
+# 而 [patch.crates-io] 做不到 —— png 依赖 miniz_oxide 0.8.9，
+# flate2 依赖 0.9.1）。
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
