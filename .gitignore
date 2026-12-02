@@ -5,6 +5,9 @@
 # 本地打包产物（发行版由 CI 生成并上传到 Release）
 /dist
 
+# 发行说明模板（Release 正文用，不入库）
+/RELEASE_NOTES.md
+
 # 临时产物与验证截图
 /exe_icon.png
 /titlebar.png
