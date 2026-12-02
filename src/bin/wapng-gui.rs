@@ -1,0 +1,1366 @@
+//! WebP / APNG 帧分解工具 —— Win32 桌面界面。
+//!
+//! 复用 `wapng_split` 的 format / decode / render 三层，只负责绘制与输入。
+
+#![windows_subsystem = "windows"]
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_NOCHANGEDIR, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use wapng_split::decode;
+use wapng_split::format;
+use wapng_split::render::{self, ExportFormat};
+
+// ---------------------------------------------------------------- 颜色
+
+// ---------------------------------------------------------------- 设计规范
+// macOS / Apple 式简约风：白 + 冷灰 + 一档系统蓝，无饱和绿青、无厚重投影。
+
+const C_PAGE: u32 = rgb(245, 247, 250); // 页面底
+const C_CARD: u32 = rgb(255, 255, 255); // 卡片 / 控件底
+const C_THUMB: u32 = rgb(248, 250, 252); // 缩略图底
+const C_LINE: u32 = rgb(229, 233, 240); // 分割线 / 浅描边
+const C_LINE_SOFT: u32 = rgb(239, 243, 248); // 浮层阴影
+const C_BORDER: u32 = rgb(210, 216, 226); // 上传区虚线框
+const C_TITLE: u32 = rgb(29, 29, 31); // 标题 #1d1d1f
+const C_TEXT: u32 = rgb(94, 94, 98); // 正文 #5e5e62
+const C_MUTED: u32 = rgb(134, 134, 139); // 次要 #86868b
+const C_BLUE: u32 = rgb(0, 113, 227); // 强调（Apple 系统蓝 #0071e3）
+const C_BLUE_BG: u32 = rgb(245, 249, 255); // 悬停底
+const C_RED: u32 = rgb(244, 49, 70); // 仅用于失败气泡
+const C_DARK: u32 = rgb(29, 29, 31); // 成功气泡深底
+const C_PILL: u32 = rgb(242, 245, 249); // 胶囊底（Ctrl+V 键帽）
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+// 圆角统一：卡片 10 / 上传区 12 / 按钮 8 / 胶囊 8（GDI 圆角无抗锯齿，半径取小以减轻阶梯感）
+const R_CARD: i32 = 10;
+const R_ZONE: i32 = 12;
+const R_PILL: i32 = 8;
+const R_BTN: i32 = 8;
+
+// 文字字号：标题 / 正文 / 次要 / 图标（沿用原版本字号）
+const F_TITLE: i32 = 28;
+const F_BODY: i32 = 21;
+const F_SMALL: i32 = 18;
+const F_ICON: i32 = 78;
+const F_ICON_LG: i32 = 78;
+
+// ---------------------------------------------------------------- 数据
+
+struct Frame {
+    no: u32,
+    delay_ms: u32,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    /// BGRA，给 StretchDIBits 用
+    thumb: Vec<u8>,
+    tw: u32,
+    th: u32,
+    sel: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    None,
+    Zone,
+    Clear,
+    SelectAll,
+    SelectNone,
+    Combo,
+    ComboPick(usize),
+    Download,
+    Zip,
+    Card(usize),
+}
+
+#[derive(Default)]
+struct Layout {
+    zone: RECT,
+    pills: Vec<RECT>,
+    clear: RECT,
+    select_all: RECT,
+    select_none: RECT,
+    combo: RECT,
+    download: RECT,
+    zip: RECT,
+    cards: Vec<RECT>,
+    grid: RECT,
+    combo_items: Vec<RECT>,
+    /// 网格内容超过可视高度时的可滚动上限
+    scroll_max: i32,
+}
+
+struct App {
+    frames: Vec<Frame>,
+    fmt: ExportFormat,
+    canvas_w: u32,
+    canvas_h: u32,
+    file_bytes: u64,
+    file_count: u32,
+    duration_ms: u64,
+    out_dir: PathBuf,
+    bubble: Option<(String, bool, Instant)>,
+    combo_open: bool,
+    hover_zone: bool,
+    hover_card: Option<usize>,
+    scroll: i32,
+    layout: Layout,
+    f_title: *mut c_void,
+    f_body: *mut c_void,
+    f_small: *mut c_void,
+    f_icon: *mut c_void,
+}
+
+impl App {
+    fn new() -> Self {
+        let out_dir = default_out_dir();
+        Self {
+            frames: Vec::new(),
+            fmt: ExportFormat::Png,
+            canvas_w: 0,
+            canvas_h: 0,
+            file_bytes: 0,
+            file_count: 0,
+            duration_ms: 0,
+            out_dir,
+            bubble: None,
+            combo_open: false,
+            hover_zone: false,
+            hover_card: None,
+            scroll: 0,
+            layout: Layout::default(),
+            f_title: std::ptr::null_mut(),
+            f_body: std::ptr::null_mut(),
+            f_small: std::ptr::null_mut(),
+            f_icon: std::ptr::null_mut(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.frames.clear();
+        self.canvas_w = 0;
+        self.canvas_h = 0;
+        self.file_bytes = 0;
+        self.file_count = 0;
+        self.duration_ms = 0;
+        self.scroll = 0;
+        self.bubble = None;
+    }
+
+    fn selected(&self) -> Vec<usize> {
+        (0..self.frames.len()).filter(|&i| self.frames[i].sel).collect()
+    }
+
+    fn say(&mut self, text: impl Into<String>, ok: bool) {
+        self.bubble = Some((text.into(), ok, Instant::now()));
+    }
+
+    fn bubble_alive(&self) -> Option<(&str, bool)> {
+        match &self.bubble {
+            Some((t, ok, at)) if at.elapsed().as_millis() < 2200 => Some((t.as_str(), *ok)),
+            _ => None,
+        }
+    }
+}
+
+fn default_out_dir() -> PathBuf {
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
+    PathBuf::from(home).join("Downloads").join("新建文件夹")
+}
+
+thread_local! {
+    static APP: RefCell<App> = RefCell::new(App::new());
+}
+
+// ---------------------------------------------------------------- 小工具
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn hit(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, color: u32) {
+    let br = CreateSolidBrush(color);
+    let pen = CreatePen(PS_NULL, 0, 0);
+    let ob = SelectObject(hdc, br);
+    let op = SelectObject(hdc, pen);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: i32, dashed: bool) {
+    let pen = CreatePen(if dashed { PS_DASH } else { PS_SOLID }, width, color);
+    let br = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
+    let op = SelectObject(hdc, pen);
+    let ob = SelectObject(hdc, br);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(pen);
+}
+
+/// 下拉箭头：折线箭头，up 为真时朝上，否则朝下。
+unsafe fn chevron(hdc: HDC, cx: i32, cy: i32, half: i32, color: u32, up: bool) {
+    let pen = CreatePen(PS_SOLID, 2, color);
+    let ob = SelectObject(hdc, pen);
+    let nb = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
+    let obr = SelectObject(hdc, nb);
+    let (p1, p2, p3) = if up {
+        (
+            POINT { x: cx - half, y: cy + 2 },
+            POINT { x: cx, y: cy - half + 2 },
+            POINT { x: cx + half, y: cy + 2 },
+        )
+    } else {
+        (
+            POINT { x: cx - half, y: cy - 2 },
+            POINT { x: cx, y: cy + half - 2 },
+            POINT { x: cx + half, y: cy - 2 },
+        )
+    };
+    MoveToEx(hdc, p1.x, p1.y, std::ptr::null_mut());
+    LineTo(hdc, p2.x, p2.y);
+    LineTo(hdc, p3.x, p3.y);
+    SelectObject(hdc, obr);
+    SelectObject(hdc, ob);
+    DeleteObject(pen);
+}
+
+unsafe fn text(
+    hdc: HDC,
+    font: *mut c_void,
+    s: &str,
+    r: &RECT,
+    color: u32,
+    center: bool,
+    vcenter: bool,
+) {
+    let old = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, color);
+    let mut flags = DT_SINGLELINE | DT_NOPREFIX;
+    if center {
+        flags |= DT_CENTER;
+    }
+    if vcenter {
+        flags |= DT_VCENTER;
+    }
+    let mut rect = *r;
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        // DrawTextW 传 cchText=0 会当成空结尾字符串读取，悬空指针会崩溃
+        SelectObject(hdc, old);
+        return;
+    }
+    DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rect, flags);
+    SelectObject(hdc, old);
+}
+
+fn text_width(hdc: HDC, font: *mut c_void, s: &str) -> i32 {
+    unsafe {
+        let old = SelectObject(hdc, font);
+        let w: Vec<u16> = s.encode_utf16().collect();
+        if w.is_empty() {
+            SelectObject(hdc, old);
+            return 0;
+        }
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            w.len() as i32,
+            &mut r,
+            DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+        SelectObject(hdc, old);
+        r.right - r.left
+    }
+}
+
+// ---------------------------------------------------------------- 缩略图
+
+fn make_thumb(rgba: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let max_w = 212.0f32;
+    let max_h = 220.0f32;
+    let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+    let tw = ((w as f32 * scale).round() as u32).max(1);
+    let th = ((h as f32 * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    let sx = w as f32 / tw as f32;
+    let sy = h as f32 / th as f32;
+    for y in 0..th {
+        for x in 0..tw {
+            let x0 = (x as f32 * sx) as u32;
+            let y0 = (y as f32 * sy) as u32;
+            let x1 = (((x + 1) as f32 * sx).ceil() as u32).min(w);
+            let y1 = (((y + 1) as f32 * sy).ceil() as u32).min(h);
+            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for yy in y0..y1.max(y0 + 1).min(h) {
+                for xx in x0..x1.max(x0 + 1).min(w) {
+                    let o = ((yy * w + xx) * 4) as usize;
+                    r += rgba[o] as u32;
+                    g += rgba[o + 1] as u32;
+                    b += rgba[o + 2] as u32;
+                    a += rgba[o + 3] as u32;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let o = ((y * tw + x) * 4) as usize;
+            // 缩略图铺白底：StretchDIBits 不认 alpha，直接把透明区合到白色上
+            let a = (a / n) as u32;
+            let inv = 255 - a;
+            out[o] = ((b / n) as u32 * a / 255 + inv) as u8;
+            out[o + 1] = ((g / n) as u32 * a / 255 + inv) as u8;
+            out[o + 2] = ((r / n) as u32 * a / 255 + inv) as u8;
+            out[o + 3] = 255;
+        }
+    }
+    (tw, th, out)
+}
+
+unsafe fn draw_bitmap(hdc: HDC, x: i32, y: i32, tw: u32, th: u32, bgra: &[u8]) {
+    if bgra.is_empty() || tw == 0 || th == 0 {
+        return;
+    }
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = tw as i32;
+    bi.bmiHeader.biHeight = -(th as i32);
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    SetStretchBltMode(hdc, HALFTONE);
+    StretchDIBits(
+        hdc,
+        x,
+        y,
+        tw as i32,
+        th as i32,
+        0,
+        0,
+        tw as i32,
+        th as i32,
+        bgra.as_ptr() as *const c_void,
+        &bi,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+}
+
+// ---------------------------------------------------------------- 载入
+
+fn load_paths(app: &mut App, paths: &[PathBuf]) {
+    let mut taken = 0;
+    let mut accepted = 0usize;
+    let mut skipped = 0usize;
+    for p in paths {
+        if taken >= 100 {
+            break;
+        }
+        taken += 1;
+        let fmt = match format::sniff(p) {
+            Ok(f) => f,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let mut src = match decode::open(p, fmt) {
+            Ok(s) => s,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let info = src.info().clone();
+        if app.canvas_w == 0 {
+            app.canvas_w = info.width;
+            app.canvas_h = info.height;
+        }
+        let mut canvas: Vec<u8> = Vec::new();
+        loop {
+            match src.next_frame(&mut canvas) {
+                Ok(Some(meta)) => {
+                    let no = app.frames.len() as u32 + 1;
+                    let (tw, th, thumb) = make_thumb(&canvas, info.width, info.height);
+                    app.frames.push(Frame {
+                        no,
+                        delay_ms: meta.delay_ms,
+                        w: info.width,
+                        h: info.height,
+                        rgba: canvas.clone(),
+                        thumb,
+                        tw,
+                        th,
+                        sel: false,
+                    });
+                    app.duration_ms += meta.delay_ms as u64;
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        app.file_bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        app.file_count += 1;
+        accepted += 1;
+    }
+    let truncated = paths.len() > 100;
+
+    let msg = if accepted == 0 {
+        "不支持的格式：仅接受 WebP / APNG 文件".to_string()
+    } else if truncated {
+        format!(
+            "已达单次上限 100 个文件，超出部分已截断；当前共 {} 帧",
+            app.frames.len()
+        )
+    } else if skipped > 0 {
+        format!(
+            "已接收 {} 个文件，共 {} 帧（{} 个文件被跳过）",
+            app.file_count,
+            app.frames.len(),
+            skipped
+        )
+    } else {
+        format!(
+            "已接收 {} 个文件，共 {} 帧",
+            app.file_count,
+            app.frames.len()
+        )
+    };
+    app.say(msg, accepted > 0);
+}
+
+// ---------------------------------------------------------------- 导出
+
+fn do_export(app: &mut App, only_selected: bool) {
+    let idxs: Vec<usize> = if only_selected {
+        app.selected()
+    } else {
+        (0..app.frames.len()).collect()
+    };
+    if idxs.is_empty() {
+        app.say(
+            if only_selected {
+                "未选中任何帧，请先勾选要下载的帧"
+            } else {
+                "暂无可打包的帧"
+            },
+            false,
+        );
+        return;
+    }
+
+    let fmt = app.fmt;
+    let dir = app.out_dir.clone();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(idxs.len());
+    for &i in &idxs {
+        let f = &app.frames[i];
+        match fmt.encode(&f.rgba, f.w, f.h) {
+            Ok(data) => entries.push((render::frame_name(i as u32, fmt.ext()), data)),
+            Err(_) => continue,
+        }
+    }
+    if entries.is_empty() {
+        app.say("导出失败：未能编码任何帧", false);
+        return;
+    }
+
+    let count = entries.len();
+    let result = if only_selected {
+        let mut last_err = None;
+        for (name, data) in &entries {
+            if let Err(e) = render::write_file(&dir, name, data) {
+                last_err = Some(e);
+                break;
+            }
+        }
+        match last_err {
+            Some(e) => Err(e.to_string()),
+            None => Ok(()),
+        }
+    } else {
+        let zip_name = format!("wapng-frames-{}x-{}.zip", count, fmt.ext());
+        let bytes = render::make_zip(&entries);
+        render::write_file(&dir, &zip_name, &bytes).map(|_| ()).map_err(|e| e.to_string())
+    };
+
+    match result {
+        Ok(()) => app.say(format!("已成功下载 {} 张图", count), true),
+        Err(e) => app.say(format!("写入失败：{}", e), false),
+    }
+}
+
+// ---------------------------------------------------------------- 文件对话框
+
+unsafe fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
+    let mut buf = vec![0u16; 32768];
+    let filter: Vec<u16> = "图片文件 (*.webp;*.png;*.apng)\0*.webp;*.png;*.apng\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("选择 WebP / APNG 动画文件");
+    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY
+        | OFN_NOCHANGEDIR;
+
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return Vec::new();
+    }
+
+    // 多选时：目录\0名1\0名2\0\0；单选时：完整路径\0\0
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    for i in 0..buf.len() {
+        if buf[i] == 0 {
+            if i == start {
+                break;
+            }
+            parts.push(String::from_utf16_lossy(&buf[start..i]));
+            start = i + 1;
+        }
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|n| dir.join(n)).collect()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 绘制
+
+fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: bool) -> Layout {
+    let pad = 24;
+    let mut l = Layout::default();
+
+    l.zone = RECT {
+        left: pad,
+        top: pad,
+        right: cw - pad,
+        bottom: pad + 280,
+    };
+
+    let row1 = l.zone.bottom + 18;
+    // 轻量信息行：不再画胶囊底，宽度只用于排布间距
+    let widths = [96, 56, 64, 72];
+    let mut x = pad;
+    for w in widths {
+        l.pills.push(RECT {
+            left: x,
+            top: row1,
+            right: x + w,
+            bottom: row1 + 34,
+        });
+        x += w + 16;
+    }
+    l.clear = RECT {
+        left: cw - pad - 72,
+        top: row1,
+        right: cw - pad,
+        bottom: row1 + 34,
+    };
+
+    let row2 = row1 + 48;
+    let mut x = pad;
+    let mut btn = |w: i32, _l: &mut Layout| {
+        let r = RECT {
+            left: x,
+            top: row2,
+            right: x + w,
+            bottom: row2 + 38,
+        };
+        x += w + 12;
+        r
+    };
+    l.select_all = btn(80, &mut l);
+    l.select_none = btn(80, &mut l);
+    l.combo = btn(180, &mut l);
+    l.download = btn(156, &mut l);
+    l.zip = btn(172, &mut l);
+
+    l.grid = RECT {
+        left: pad,
+        top: row2 + 38 + 20,
+        right: cw - pad,
+        bottom: ch - 40,
+    };
+
+    let gap = 20;
+    let card_w = 240;
+    let card_h = 288;
+    let avail = (l.grid.right - l.grid.left).max(card_w);
+    let cols = ((avail + gap) / (card_w + gap)).max(1);
+    for i in 0..n_cards {
+        let col = i as i32 % cols;
+        let row = i as i32 / cols;
+        let cx = l.grid.left + col * (card_w + gap);
+        let cy = l.grid.top + row * (card_h + gap) - scroll;
+        l.cards.push(RECT {
+            left: cx,
+            top: cy,
+            right: cx + card_w,
+            bottom: cy + card_h,
+        });
+    }
+
+    if combo_open {
+        for i in 0..ExportFormat::ALL.len() {
+            let top = l.combo.bottom + 4 + i as i32 * 36;
+            l.combo_items.push(RECT {
+                left: l.combo.left,
+                top,
+                right: l.combo.right,
+                bottom: top + 34,
+            });
+        }
+    }
+
+    // 内容高度超出可视高度时才有滚动空间
+    let rows = (n_cards as i32 + cols - 1) / cols;
+    let content_h = (rows * (card_h + gap) - gap).max(0);
+    let view_h = (l.grid.bottom - l.grid.top).max(0);
+    l.scroll_max = (content_h - view_h).max(0);
+
+    l
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let cw = rc.right;
+    let ch = rc.bottom;
+
+    let mdc = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, cw, ch);
+    let old_bmp = SelectObject(mdc, bmp);
+
+    let page = CreateSolidBrush(C_PAGE);
+    FillRect(mdc, &rc, page);
+    DeleteObject(page);
+
+    APP.with(|cell| {
+        let mut app = cell.borrow_mut();
+
+        if app.f_title.is_null() {
+            let face = wide("Microsoft YaHei UI");
+            app.f_title = CreateFontW(F_TITLE, 0, 0, 0, 700, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            app.f_body = CreateFontW(F_BODY, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            app.f_small = CreateFontW(F_SMALL, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            app.f_icon = CreateFontW(F_ICON, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+        }
+
+        let n = app.frames.len();
+        app.layout = compute_layout(cw, ch, n, app.scroll, app.combo_open);
+        let l = &app.layout;
+
+        // ---- 上传区（白底大卡片 + 细灰虚线边框，悬停时淡蓝底 + 蓝色虚线 + 蓝色图标）
+        round_fill(mdc, &l.zone, R_ZONE, if app.hover_zone { C_BLUE_BG } else { C_CARD });
+        round_stroke(
+            mdc,
+            &l.zone,
+            R_ZONE,
+            if app.hover_zone { C_BLUE } else { C_BORDER },
+            1,
+            true,
+        );
+
+        let zone_color = if app.hover_zone { C_BLUE } else { C_MUTED };
+        let center = l.zone.left + (l.zone.right - l.zone.left) / 2;
+
+        let ic = RECT {
+            left: center - F_ICON_LG / 2,
+            top: l.zone.top + 32,
+            right: center + F_ICON_LG / 2,
+            bottom: l.zone.top + 32 + F_ICON_LG,
+        };
+        text(mdc, app.f_icon, "⬆", &ic, zone_color, true, true);
+
+        let t1 = RECT {
+            left: l.zone.left,
+            top: l.zone.top + 122,
+            right: l.zone.right,
+            bottom: l.zone.top + 158,
+        };
+        text(mdc, app.f_title, "上传 WebP 动画文件", &t1, C_TITLE, true, true);
+
+        let lines = [
+            "拖拽文件到此处，或点击选择文件",
+            "支持动态 WebP（ANIM），最大 50MB",
+            "支持批量上传",
+        ];
+        for (i, s) in lines.iter().enumerate() {
+            let lr = RECT {
+                left: l.zone.left,
+                top: l.zone.top + 164 + i as i32 * 28,
+                right: l.zone.right,
+                bottom: l.zone.top + 190 + i as i32 * 28,
+            };
+            text(mdc, app.f_small, s, &lr, C_TEXT, true, true);
+        }
+
+        // 带键帽的第四行：也可直接 [Ctrl+V] 粘贴图片
+        let y = l.zone.top + 164 + 3 * 28;
+        let a = "也可直接";
+        let key = "Ctrl+V";
+        let b = "粘贴图片";
+        let wa = text_width(mdc, app.f_small, a);
+        let wk = text_width(mdc, app.f_small, key);
+        let wb = text_width(mdc, app.f_small, b);
+        let kbox = wk + 12;
+        let total = wa + 8 + kbox + 8 + wb;
+        let mut x = center - total / 2;
+        let ar = RECT {
+            left: x,
+            top: y,
+            right: x + wa + 4,
+            bottom: y + 26,
+        };
+        text(mdc, app.f_small, a, &ar, C_TEXT, false, true);
+        x += wa + 8;
+        let kr = RECT {
+            left: x,
+            top: y + 1,
+            right: x + kbox,
+            bottom: y + 25,
+        };
+        round_fill(mdc, &kr, R_PILL, C_PILL);
+        text(mdc, app.f_small, key, &kr, C_TEXT, true, true);
+        x += kbox + 8;
+        let br = RECT {
+            left: x,
+            top: y,
+            right: x + wb + 4,
+            bottom: y + 26,
+        };
+        text(mdc, app.f_small, b, &br, C_TEXT, false, true);
+
+        // ---- 信息胶囊
+        let dims = if app.canvas_w == 0 {
+            "—".to_string()
+        } else {
+            format!("{} × {}", app.canvas_w, app.canvas_h)
+        };
+        let pills = [
+            dims,
+            format!("{} 帧", n),
+            format!("{:.2}s", app.duration_ms as f64 / 1000.0),
+            fmt_size(app.file_bytes),
+        ];
+        for (i, s) in pills.iter().enumerate() {
+            let r = l.pills[i];
+            // 轻量信息行：数字深色、标签次要，不做凸起小块
+            let mut tr = r;
+            tr.left += 18;
+            tr.right -= 18;
+            let (val, label) = match s.find(' ') {
+                Some(p) => (&s[..p], &s[p..]),
+                None => (s.as_str(), ""),
+            };
+            let wv = text_width(mdc, app.f_small, val);
+            let wl = text_width(mdc, app.f_small, label);
+            let mut vr = tr;
+            vr.right = tr.left + wv + 4;
+            text(mdc, app.f_small, val, &vr, C_TEXT, false, true);
+            if !label.is_empty() {
+                let mut lr = tr;
+                lr.left = tr.left + wv + 4;
+                lr.right = lr.left + wl + 4;
+                text(mdc, app.f_small, label, &lr, C_MUTED, false, true);
+            }
+        }
+
+        // ---- 清空
+        button(mdc, app.f_body, &l.clear, "清空", C_CARD, C_TEXT, false);
+
+        // ---- 第二行控件
+        button(mdc, app.f_body, &l.select_all, "全选", C_CARD, C_TEXT, false);
+        button(mdc, app.f_body, &l.select_none, "取消", C_CARD, C_TEXT, false);
+
+        // 导出格式下拉
+        round_fill(mdc, &l.combo, R_BTN, C_CARD);
+        round_stroke(
+            mdc,
+            &l.combo,
+            R_BTN,
+            if app.combo_open { C_BLUE } else { C_LINE },
+            1,
+            false,
+        );
+        let mut cr = l.combo;
+        cr.left += 14;
+        cr.right -= 32;
+        text(mdc, app.f_body, app.fmt.label(), &cr, C_TEXT, false, true);
+        let acx = l.combo.right - 16;
+        let acy = (l.combo.top + l.combo.bottom) / 2;
+        chevron(mdc, acx, acy, 5, C_BLUE, app.combo_open);
+
+        let dl_label = if app.selected().is_empty() {
+            "下载选中".to_string()
+        } else {
+            format!("下载选中 ({})", app.selected().len())
+        };
+        button(mdc, app.f_body, &l.download, &dl_label, C_BLUE, C_CARD, true);
+        button(mdc, app.f_body, &l.zip, "打包全部为 ZIP", C_CARD, C_TEXT, false);
+
+        // ---- 帧网格（整块裁剪到网格区域内，滚动时卡片不会溢出到上传区/工具条）
+        let grid_rgn = CreateRectRgn(l.grid.left, l.grid.top, l.grid.right, l.grid.bottom);
+        SelectClipRgn(mdc, grid_rgn);
+
+        if n == 0 {
+            let mut r = l.grid;
+            r.top += 72;
+            picture_icon(mdc, (l.grid.left + l.grid.right) / 2, r.top + 28, 64, C_LINE);
+            let mut t = r;
+            t.top += 80;
+            t.bottom = t.top + 30;
+            text(
+                mdc,
+                app.f_body,
+                "上传 WebP 动画后，帧将显示在这里",
+                &t,
+                C_TITLE,
+                true,
+                true,
+            );
+            let mut s = r;
+            s.top += 116;
+            s.bottom = s.top + 24;
+            text(
+                mdc,
+                app.f_small,
+                "支持批量提取、单帧下载、打包导出",
+                &s,
+                C_MUTED,
+                true,
+                true,
+            );
+        }
+
+        for (i, card) in l.cards.iter().enumerate() {
+            if card.bottom < l.grid.top || card.top > l.grid.bottom {
+                continue;
+            }
+            let f = &app.frames[i];
+            let sel = f.sel;
+            let hover = app.hover_card == Some(i);
+
+            // 卡片：白底 + 细描边，不做厚重投影
+            round_fill(mdc, card, R_CARD, C_CARD);
+            if sel {
+                round_stroke(mdc, card, R_CARD, C_BLUE, 1, false);
+            } else if hover {
+                round_stroke(mdc, card, R_CARD, C_BORDER, 1, false);
+            } else {
+                round_stroke(mdc, card, R_CARD, C_LINE, 1, false);
+            }
+
+            let thumb_area = RECT {
+                left: card.left + 8,
+                top: card.top + 8,
+                right: card.right - 8,
+                bottom: card.bottom - 46,
+            };
+            round_fill(mdc, &thumb_area, 10, if sel { C_BLUE_BG } else { C_THUMB });
+
+            let ix = thumb_area.left + (thumb_area.right - thumb_area.left - f.tw as i32) / 2;
+            let iy = thumb_area.top + (thumb_area.bottom - thumb_area.top - f.th as i32) / 2;
+            draw_bitmap(mdc, ix, iy, f.tw, f.th, &f.thumb);
+
+            // 勾选框
+            let cb = RECT {
+                left: card.right - 46,
+                top: card.top + 10,
+                right: card.right - 14,
+                bottom: card.top + 42,
+            };
+            if sel {
+                round_fill(mdc, &cb, 8, C_BLUE);
+                text(mdc, app.f_small, "✓", &cb, C_CARD, true, true);
+            } else {
+                round_fill(mdc, &cb, 8, C_CARD);
+                round_stroke(mdc, &cb, 8, if hover { C_BLUE } else { C_LINE }, 1, false);
+            }
+
+            // 底栏：分隔线 + 帧序号 / 时长
+            let line = RECT {
+                left: card.left + 8,
+                top: card.bottom - 42,
+                right: card.right - 8,
+                bottom: card.bottom - 41,
+            };
+            let pen = CreatePen(PS_SOLID, 1, C_LINE);
+            let op = SelectObject(mdc, pen);
+            let nb = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
+            let ob = SelectObject(mdc, nb);
+            MoveToEx(mdc, line.left, line.top, std::ptr::null_mut());
+            LineTo(mdc, line.right, line.top);
+            SelectObject(mdc, ob);
+            SelectObject(mdc, op);
+            DeleteObject(pen);
+
+            let mut fr = *card;
+            fr.top = card.bottom - 38;
+            fr.bottom = card.bottom - 10;
+            fr.left += 14;
+            let mut idx = fr;
+            idx.right = fr.left + 72;
+            text(mdc, app.f_small, &format!("#{}", f.no), &idx, C_TEXT, false, true);
+            let mut dur = fr;
+            dur.left = fr.right - 104;
+            dur.right = fr.right;
+            text(
+                mdc,
+                app.f_small,
+                &format!("{}ms", f.delay_ms),
+                &dur,
+                C_MUTED,
+                false,
+                true,
+            );
+        }
+
+        // 恢复裁剪：SelectObject(NULL) 不会清除裁剪区，必须用 SelectClipRgn(NULL)
+        SelectClipRgn(mdc, std::ptr::null_mut());
+        DeleteObject(grid_rgn);
+
+        // ---- 导出格式下拉列表（先铺不透明面板，避免网格卡片从间隙/圆角透出）
+        if app.combo_open && !l.combo_items.is_empty() {
+            let panel = RECT {
+                left: l.combo.left,
+                top: l.combo_items[0].top - 2,
+                right: l.combo.right,
+                bottom: l.combo_items[l.combo_items.len() - 1].bottom + 2,
+            };
+            let shadow = RECT {
+                left: panel.left,
+                top: panel.top + 3,
+                right: panel.right,
+                bottom: panel.bottom + 3,
+            };
+            round_fill(mdc, &shadow, R_BTN, C_LINE_SOFT);
+            round_fill(mdc, &panel, R_BTN, C_CARD);
+            round_stroke(mdc, &panel, R_BTN, C_LINE, 1, false);
+
+            for (i, r) in l.combo_items.iter().enumerate() {
+                let picked = app.fmt == ExportFormat::ALL[i];
+                if picked {
+                    round_fill(mdc, r, R_BTN, C_BLUE_BG);
+                }
+                let mut tr = *r;
+                tr.left += 12;
+                text(
+                    mdc,
+                    app.f_body,
+                    ExportFormat::ALL[i].label(),
+                    &tr,
+                    if picked { C_BLUE } else { C_TEXT },
+                    false,
+                    true,
+                );
+            }
+        }
+
+        // ---- 底部状态行
+        let pr = RECT {
+            left: 24,
+            top: ch - 38,
+            right: cw - 24,
+            bottom: ch - 12,
+        };
+        text(
+            mdc,
+            app.f_small,
+            &format!("导出目录：{}", app.out_dir.display()),
+            &pr,
+            C_MUTED,
+            false,
+            true,
+        );
+
+        // ---- 气泡提示
+        if let Some((msg, ok)) = app.bubble_alive() {
+            let msg = msg.to_string();
+            let tw = text_width(mdc, app.f_body, &msg) + 52;
+            let bx = (cw - tw) / 2;
+            let br = RECT {
+                left: bx,
+                top: 18,
+                right: bx + tw,
+                bottom: 62,
+            };
+            round_fill(mdc, &br, 20, if ok { C_DARK } else { C_RED });
+            let glyph = if ok { "✓" } else { "✕" };
+            let gp = RECT {
+                left: br.left + 18,
+                top: br.top + 9,
+                right: br.left + 40,
+                bottom: br.bottom - 9,
+            };
+            text(mdc, app.f_body, glyph, &gp, C_CARD, true, true);
+            let mut tr = br;
+            tr.left += 44;
+            text(mdc, app.f_body, &msg, &tr, C_CARD, false, true);
+        }
+    });
+
+    BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
+    SelectObject(mdc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mdc);
+    EndPaint(hwnd, &ps);
+}
+
+
+/// 简笔「图片」图标：圆角外框 + 太阳 + 山。
+unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
+    let half_w = size / 2;
+    let half_h = size * 3 / 8;
+    let frame = RECT {
+        left: cx - half_w,
+        top: cy - half_h,
+        right: cx + half_w,
+        bottom: cy + half_h,
+    };
+    let pen = CreatePen(PS_SOLID, 3, color);
+    let ob = SelectObject(hdc, pen);
+    let nb = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
+    let obr = SelectObject(hdc, nb);
+    RoundRect(hdc, frame.left, frame.top, frame.right, frame.bottom, 14, 14);
+    SelectObject(hdc, obr);
+    SelectObject(hdc, ob);
+    DeleteObject(pen);
+
+    // 太阳
+    let sx = frame.left + size / 4;
+    let sy = frame.top + size / 4;
+    let sr = size / 9;
+    round_fill(
+        hdc,
+        &RECT {
+            left: sx - sr,
+            top: sy - sr,
+            right: sx + sr,
+            bottom: sy + sr,
+        },
+        sr,
+        color,
+    );
+
+    // 山
+    let br = CreateSolidBrush(color);
+    let ob = SelectObject(hdc, br);
+    let up = frame.bottom - 6;
+    let pts = [
+        POINT {
+            x: frame.left + 6,
+            y: up,
+        },
+        POINT {
+            x: frame.left + size / 2 - 4,
+            y: up - size / 2 + 6,
+        },
+        POINT {
+            x: frame.right - 6,
+            y: up,
+        },
+    ];
+    Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(hdc, ob);
+    DeleteObject(br);
+}
+
+/// 中性按钮：白底浅描边；主按钮：纯色实底。
+unsafe fn button(
+    hdc: HDC,
+    font: *mut c_void,
+    r: &RECT,
+    label: &str,
+    bg: u32,
+    fg: u32,
+    solid: bool,
+) {
+    round_fill(hdc, r, R_BTN, bg);
+    if !solid {
+        round_stroke(hdc, r, R_BTN, C_LINE, 1, false);
+    }
+    text(hdc, font, label, r, fg, true, true);
+}
+
+fn fmt_size(b: u64) -> String {
+    if b >= 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / 1048576.0)
+    } else {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    }
+}
+
+// ---------------------------------------------------------------- 输入
+
+fn hit_action(l: &Layout, x: i32, y: i32) -> Action {
+    if !l.combo_items.is_empty() {
+        for (i, r) in l.combo_items.iter().enumerate() {
+            if hit(r, x, y) {
+                return Action::ComboPick(i);
+            }
+        }
+    }
+    if hit(&l.zone, x, y) {
+        return Action::Zone;
+    }
+    if hit(&l.clear, x, y) {
+        return Action::Clear;
+    }
+    if hit(&l.select_all, x, y) {
+        return Action::SelectAll;
+    }
+    if hit(&l.select_none, x, y) {
+        return Action::SelectNone;
+    }
+    if hit(&l.combo, x, y) {
+        return Action::Combo;
+    }
+    if hit(&l.download, x, y) {
+        return Action::Download;
+    }
+    if hit(&l.zip, x, y) {
+        return Action::Zip;
+    }
+    for (i, r) in l.cards.iter().enumerate() {
+        if hit(r, x, y) {
+            return Action::Card(i);
+        }
+    }
+    Action::None
+}
+
+unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut r);
+    (r.right, r.bottom)
+}
+
+unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
+    APP.with(|cell| {
+        let mut app = cell.borrow_mut();
+        let action = hit_action(&app.layout, x, y);
+
+        if app.combo_open && !matches!(action, Action::ComboPick(_) | Action::Combo) {
+            app.combo_open = false;
+        }
+
+        match action {
+            Action::Zone => {
+                let files = pick_files(hwnd);
+                if !files.is_empty() {
+                    load_paths(&mut app, &files);
+                }
+            }
+            Action::Card(i) => {
+                if let Some(f) = app.frames.get_mut(i) {
+                    f.sel = !f.sel;
+                }
+            }
+            Action::Clear => app.reset(),
+            Action::SelectAll => app.frames.iter_mut().for_each(|f| f.sel = true),
+            Action::SelectNone => app.frames.iter_mut().for_each(|f| f.sel = false),
+            Action::Combo => app.combo_open = !app.combo_open,
+            Action::ComboPick(i) => {
+                app.fmt = ExportFormat::ALL[i];
+                app.combo_open = false;
+            }
+            Action::Download => do_export(&mut app, true),
+            Action::Zip => do_export(&mut app, false),
+            Action::None => {
+                app.hover_card = None;
+            }
+        }
+    });
+    if APP.with(|c| c.borrow().bubble.is_some()) {
+        SetTimer(hwnd, 2, 2200, None);
+    }
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            paint(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_LBUTTONDOWN => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            on_click(hwnd, x, y);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let (cw, ch) = client_size(hwnd);
+            let mut changed = false;
+            APP.with(|cell| {
+                let mut app = cell.borrow_mut();
+                let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
+                let inside = hit(&l.zone, x, y);
+                if inside != app.hover_zone {
+                    app.hover_zone = inside;
+                    changed = true;
+                }
+                let card = l.cards.iter().position(|r| hit(r, x, y));
+                if card != app.hover_card {
+                    app.hover_card = card;
+                    changed = true;
+                }
+            });
+            if changed {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            // 向上滚动 delta > 0，内容上移 => scroll 减小
+            let steps = (delta / 120).clamp(-8, 8);
+            let mut changed = false;
+            APP.with(|cell| {
+                let mut app = cell.borrow_mut();
+                let (cw, ch) = client_size(hwnd);
+                let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
+                let next = (app.scroll - steps * 48).clamp(0, l.scroll_max);
+                if next != app.scroll {
+                    app.scroll = next;
+                    changed = true;
+                }
+            });
+            // 只有真正滚动时才重绘，避免无效刷新造成闪烁
+            if changed {
+                let mut full: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut full);
+                InvalidateRect(hwnd, &full, 0);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wp == 2 {
+                APP.with(|cell| {
+                    let mut app = cell.borrow_mut();
+                    app.bubble = None;
+                });
+                KillTimer(hwnd, 2);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ---------------------------------------------------------------- 入口
+
+fn main() {
+    unsafe {
+        // 声明 Per-Monitor V2 DPI 感知：避免高缩放比例下整窗被系统位图拉伸导致边缘/文字发虚
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class_name = wide("WapngSplitWindow");
+        // 加载应用图标（标题栏 / 任务栏）：资源 ID 1 需用 MAKEINTRESOURCEW(1)
+        let icon = LoadIconW(hinst, 1 as *const u16);
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: icon,
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let title = wide("WebP / APNG 动画帧分解工具 v1.0");
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1240,
+            940,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+
+        // 支持把文件拖到 exe 图标上（或命令行传路径）直接打开
+        let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+        if !args.is_empty() {
+            APP.with(|cell| {
+                let mut app = cell.borrow_mut();
+                load_paths(&mut app, &args);
+            });
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Path) {}

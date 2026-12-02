@@ -1,0 +1,57 @@
+# wapng-split v1.0
+
+WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
+
+## 分层
+
+| 层 | 文件 | 职责 |
+|---|---|---|
+| 格式识别 | `src/format.rs` | 只读 12 字节文件头，`RIFF`+`WEBP` → WebP，PNG 八字节签名 → APNG |
+| 解码合成 | `src/decode/` | `FrameSource` 统一接口；`webp.rs` / `apng.rs` 各自实现 |
+| 导出 | `src/export.rs` | 合成帧 → `frame_0001.png`（1 基、4 位补零） |
+| 编码 | `src/render.rs` | PNG / JPEG / WebP（有损·无损）编码 + ZIP 打包 |
+| 编排 | `src/lib.rs` | `run()` + `Progress` 事件，CLI 与 GUI 共用 |
+| 界面 | `src/bin/wapng-gui.rs` | GDI 自绘窗口；`build.rs` 嵌入图标与 v1.0 版本资源 |
+
+## 命令行
+
+```bash
+cargo run --release -- <输入.webp|.png> [输出目录]
+```
+
+输出目录缺省为 `<输入名>_frames`。
+
+## 图形界面
+
+```bash
+cargo run --release --bin wapng-gui -- <输入.webp|.png>
+```
+
+- 上传：点击选择 / 拖拽 / `Ctrl+V` 粘贴，支持批量
+- 导出格式：PNG（无损）/ JPEG（有损）/ WebP（有损）/ WebP（无损）
+- 「下载选中」逐帧写出，「打包全部为 ZIP」打包全部帧
+- 默认导出目录：`%USERPROFILE%\Downloads\新建文件夹`
+
+## 帧参数
+
+每帧输出：`时长(ms)`、`偏移(x,y)`、`矩形(w,h)`、`blend`、`dispose`。
+GUI 暂不展示这些参数（解码器已合成完整画布），是后续「原始子帧模式」的接口。
+
+## 构建说明
+
+crates.io 在部分网络环境不可达，依赖已随仓库提供在 `vendor/`，并通过
+`.cargo/config.toml` 的 `[patch.crates-io]` 指向本地路径，可离线构建：
+
+```bash
+cargo build --release --offline
+```
+
+Windows 资源（图标 `resources/app.ico`、版本 v1.0）由 `build.rs` + `winres`
+在编译期嵌入；`resources/app.ico` 由 `icon_src.png` 经 `make_ico.py` 生成
+（16/24/32/48/64/128/256 七档）。
+
+## 未实现（留扩展点）
+
+- 批量处理：`Job` 单文件，包一层遍历即可
+- 原始子帧导出：`FrameMeta` 已带矩形与 blend/dispose，接 `decode` 内部子帧缓冲即可
+- GUI 帧参数面板：消费 `Progress` 的四个状态位（文件信息 / 帧总数 / 当前帧 / 进度）

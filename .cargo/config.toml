@@ -1,0 +1,4 @@
+[patch.crates-io]
+image-webp = { path = "vendor/image-webp-0.2.5" }
+byteorder-lite = { path = "vendor/byteorder-lite-0.1.0" }
+quick-error = { path = "vendor/quick-error-2.0.1" }

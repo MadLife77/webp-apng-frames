@@ -1,0 +1,11 @@
+/target
+*.exe
+!resources/*.exe
+
+# 生成物与临时截图
+/icon_src.png
+/exe_icon.png
+/titlebar.png
+/*.png
+!/resources/app.ico
+!/fixtures/*.png
