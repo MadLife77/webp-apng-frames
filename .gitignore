@@ -2,10 +2,13 @@
 *.exe
 !resources/*.exe
 
-# 生成物与临时截图
-/icon_src.png
+# 本地打包产物（发行版由 CI 生成并上传到 Release）
+/dist
+
+# 临时产物与验证截图
 /exe_icon.png
 /titlebar.png
 /*.png
+!/icon_src.png
 !/resources/app.ico
 !/fixtures/*.png

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (offline, vendored deps)
+        run: cargo build --release --offline
+      - name: Test
+        run: cargo test --offline
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --offline
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = "v${{ github.ref_name }}"
+          $stage = "wapng-split-$ver"
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item target/release/wapng-gui.exe "$stage/wapng-gui.exe"
+          Copy-Item target/release/wapng-split.exe "$stage/wapng-split.exe" -ErrorAction SilentlyContinue
+          Copy-Item README.md, LICENSE "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            wapng-split-*.zip
+          generate_release_notes: true

@@ -2,6 +2,21 @@
 
 WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
+[![CI](https://github.com/MadLife77/webp-apng-frames/actions/workflows/ci.yml/badge.svg)](https://github.com/MadLife77/webp-apng-frames/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MadLife77/webp-apng-frames)](https://github.com/MadLife77/webp-apng-frames/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+## 下载
+
+发行版页面：<https://github.com/MadLife77/webp-apng-frames/releases/latest>
+
+`wapng-split-v1.0.zip` 内含：
+
+| 文件 | 说明 |
+|---|---|
+| `wapng-gui.exe` | 图形界面版（双击运行） |
+| `wapng-split.exe` | 命令行版 |
+
 ## 分层
 
 | 层 | 文件 | 职责 |
@@ -55,3 +70,7 @@ Windows 资源（图标 `resources/app.ico`、版本 v1.0）由 `build.rs` + `wi
 - 批量处理：`Job` 单文件，包一层遍历即可
 - 原始子帧导出：`FrameMeta` 已带矩形与 blend/dispose，接 `decode` 内部子帧缓冲即可
 - GUI 帧参数面板：消费 `Progress` 的四个状态位（文件信息 / 帧总数 / 当前帧 / 进度）
+
+## License
+
+[MIT](LICENSE)。`vendor/` 下随仓库提供的第三方 crate 保留各自许可证。
