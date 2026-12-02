@@ -4,9 +4,9 @@
 
 #![windows_subsystem = "windows"]
 
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -19,6 +19,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use wapng_split::decode;
@@ -64,6 +65,7 @@ const F_ICON_LG: i32 = 78;
 
 // ---------------------------------------------------------------- 数据
 
+#[derive(Clone)]
 struct Frame {
     no: u32,
     delay_ms: u32,
@@ -106,6 +108,10 @@ struct Layout {
     combo_items: Vec<RECT>,
     /// 网格内容超过可视高度时的可滚动上限
     scroll_max: i32,
+    /// 纵向滚动条轨道 / 滑块
+    scrollbar: RECT,
+    thumb: RECT,
+    has_scroll: bool,
 }
 
 struct App {
@@ -122,12 +128,23 @@ struct App {
     hover_zone: bool,
     hover_card: Option<usize>,
     scroll: i32,
+    /// 滚动条拖拽状态
+    drag_scroll: bool,
+    drag_start_y: i32,
+    drag_start_scroll: i32,
+    hover_thumb: bool,
     layout: Layout,
+    busy: bool,
     f_title: *mut c_void,
     f_body: *mut c_void,
     f_small: *mut c_void,
     f_icon: *mut c_void,
 }
+
+/// App 内的 Win32 句柄（HWND / HFONT）都由 Mutex 串行访问，
+/// 这里手动声明跨线程安全。
+unsafe impl Send for App {}
+unsafe impl Sync for App {}
 
 impl App {
     fn new() -> Self {
@@ -146,7 +163,12 @@ impl App {
             hover_zone: false,
             hover_card: None,
             scroll: 0,
+            drag_scroll: false,
+            drag_start_y: 0,
+            drag_start_scroll: 0,
+            hover_thumb: false,
             layout: Layout::default(),
+            busy: false,
             f_title: std::ptr::null_mut(),
             f_body: std::ptr::null_mut(),
             f_small: std::ptr::null_mut(),
@@ -162,6 +184,8 @@ impl App {
         self.file_count = 0;
         self.duration_ms = 0;
         self.scroll = 0;
+        self.drag_scroll = false;
+        self.hover_thumb = false;
         self.bubble = None;
     }
 
@@ -173,9 +197,11 @@ impl App {
         self.bubble = Some((text.into(), ok, Instant::now()));
     }
 
-    fn bubble_alive(&self) -> Option<(&str, bool)> {
+    fn bubble_view(&self) -> Option<(&str, bool)> {
         match &self.bubble {
-            Some((t, ok, at)) if at.elapsed().as_millis() < 2200 => Some((t.as_str(), *ok)),
+            Some((t, ok, at)) if self.busy || at.elapsed().as_millis() < 2200 => {
+                Some((t.as_str(), *ok))
+            }
             _ => None,
         }
     }
@@ -186,8 +212,31 @@ fn default_out_dir() -> PathBuf {
     PathBuf::from(home).join("Downloads").join("新建文件夹")
 }
 
-thread_local! {
-    static APP: RefCell<App> = RefCell::new(App::new());
+static APP: OnceLock<Mutex<App>> = OnceLock::new();
+
+fn app() -> &'static Mutex<App> {
+    APP.get_or_init(|| Mutex::new(App::new()))
+}
+
+/// 后台任务完成后回贴给 UI 线程的自定义消息
+const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
+const WM_APP_EXPORT_DONE: u32 = WM_APP + 2;
+
+/// 把解码/导出等重活放到后台线程执行；完成后通过 PostMessage 通知 UI 刷新。
+/// 任务内部必须自行用短临界区访问全局状态，不能全程持有 App 锁，
+/// 否则 UI 线程会在 lock() 上阻塞、窗口照样被判为「未响应」。
+fn spawn_worker(hwnd: HWND, done_msg: u32, work: impl FnOnce() + Send + 'static) {
+    // HWND 是裸指针，本身不 Send；转成 isize 跨线程传递，回贴时再还原
+    let hwnd = hwnd as isize;
+    std::thread::spawn(move || {
+        work();
+        if let Ok(mut guard) = app().lock() {
+            guard.busy = false;
+        }
+        unsafe {
+            PostMessageW(hwnd as HWND, done_msg, 0, 0);
+        }
+    });
 }
 
 // ---------------------------------------------------------------- 小工具
@@ -384,10 +433,29 @@ unsafe fn draw_bitmap(hdc: HDC, x: i32, y: i32, tw: u32, th: u32, bgra: &[u8]) {
 
 // ---------------------------------------------------------------- 载入
 
-fn load_paths(app: &mut App, paths: &[PathBuf]) {
-    let mut taken = 0;
+// 后台解码产物：先在工作线程本地攒好，再用短临界区合并进 App
+struct LoadOutcome {
+    frames: Vec<Frame>,
+    file_bytes: u64,
+    file_count: u32,
+    duration_ms: u64,
+    canvas_w: u32,
+    canvas_h: u32,
+    message: String,
+    ok: bool,
+}
+
+fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut file_bytes: u64 = 0;
+    let mut file_count: u32 = 0;
+    let mut duration_ms: u64 = 0;
+    let mut canvas_w = 0u32;
+    let mut canvas_h = 0u32;
     let mut accepted = 0usize;
     let mut skipped = 0usize;
+    let mut taken = 0usize;
+
     for p in paths {
         if taken >= 100 {
             break;
@@ -408,17 +476,17 @@ fn load_paths(app: &mut App, paths: &[PathBuf]) {
             }
         };
         let info = src.info().clone();
-        if app.canvas_w == 0 {
-            app.canvas_w = info.width;
-            app.canvas_h = info.height;
+        if canvas_w == 0 {
+            canvas_w = info.width;
+            canvas_h = info.height;
         }
         let mut canvas: Vec<u8> = Vec::new();
         loop {
             match src.next_frame(&mut canvas) {
                 Ok(Some(meta)) => {
-                    let no = app.frames.len() as u32 + 1;
+                    let no = frames.len() as u32 + 1;
                     let (tw, th, thumb) = make_thumb(&canvas, info.width, info.height);
-                    app.frames.push(Frame {
+                    frames.push(Frame {
                         no,
                         delay_ms: meta.delay_ms,
                         w: info.width,
@@ -429,51 +497,71 @@ fn load_paths(app: &mut App, paths: &[PathBuf]) {
                         th,
                         sel: false,
                     });
-                    app.duration_ms += meta.delay_ms as u64;
+                    duration_ms += meta.delay_ms as u64;
                 }
                 Ok(None) => break,
                 Err(_) => break,
             }
         }
-        app.file_bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        app.file_count += 1;
+        file_bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        file_count += 1;
         accepted += 1;
     }
     let truncated = paths.len() > 100;
-
-    let msg = if accepted == 0 {
+    let total = frames.len();
+    let message = if accepted == 0 {
         "不支持的格式：仅接受 WebP / APNG 文件".to_string()
     } else if truncated {
-        format!(
-            "已达单次上限 100 个文件，超出部分已截断；当前共 {} 帧",
-            app.frames.len()
-        )
+        format!("已达单次上限 100 个文件，超出部分已截断；当前共 {} 帧", total)
     } else if skipped > 0 {
         format!(
             "已接收 {} 个文件，共 {} 帧（{} 个文件被跳过）",
-            app.file_count,
-            app.frames.len(),
-            skipped
+            file_count, total, skipped
         )
     } else {
-        format!(
-            "已接收 {} 个文件，共 {} 帧",
-            app.file_count,
-            app.frames.len()
-        )
+        format!("已接收 {} 个文件，共 {} 帧", file_count, total)
     };
-    app.say(msg, accepted > 0);
+    LoadOutcome {
+        frames,
+        file_bytes,
+        file_count,
+        duration_ms,
+        canvas_w,
+        canvas_h,
+        message,
+        ok: accepted > 0,
+    }
+}
+
+// 短临界区：把后台解码产物合并进全局状态
+fn merge_load(outcome: LoadOutcome) {
+    let mut app = app().lock().unwrap();
+    if app.canvas_w == 0 {
+        app.canvas_w = outcome.canvas_w;
+        app.canvas_h = outcome.canvas_h;
+    }
+    app.frames.extend(outcome.frames);
+    app.file_bytes += outcome.file_bytes;
+    app.file_count += outcome.file_count;
+    app.duration_ms += outcome.duration_ms;
+    app.say(outcome.message, outcome.ok);
 }
 
 // ---------------------------------------------------------------- 导出
 
-fn do_export(app: &mut App, only_selected: bool) {
-    let idxs: Vec<usize> = if only_selected {
-        app.selected()
-    } else {
-        (0..app.frames.len()).collect()
+fn do_export(only_selected: bool) {
+    // 短临界区快照帧索引、格式与输出目录；逐帧再加锁取 RGBA，编码/写盘在锁外完成
+    let (idxs, fmt, dir): (Vec<usize>, ExportFormat, PathBuf) = {
+        let app = app().lock().unwrap();
+        let idxs: Vec<usize> = if only_selected {
+            app.selected()
+        } else {
+            (0..app.frames.len()).collect()
+        };
+        (idxs, app.fmt, app.out_dir.clone())
     };
     if idxs.is_empty() {
+        let mut app = app().lock().unwrap();
         app.say(
             if only_selected {
                 "未选中任何帧，请先勾选要下载的帧"
@@ -485,17 +573,20 @@ fn do_export(app: &mut App, only_selected: bool) {
         return;
     }
 
-    let fmt = app.fmt;
-    let dir = app.out_dir.clone();
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(idxs.len());
     for &i in &idxs {
-        let f = &app.frames[i];
-        match fmt.encode(&f.rgba, f.w, f.h) {
+        let (rgba, w, h) = {
+            let app = app().lock().unwrap();
+            let f = &app.frames[i];
+            (f.rgba.clone(), f.w, f.h)
+        };
+        match fmt.encode(&rgba, w, h) {
             Ok(data) => entries.push((render::frame_name(i as u32, fmt.ext()), data)),
             Err(_) => continue,
         }
     }
     if entries.is_empty() {
+        let mut app = app().lock().unwrap();
         app.say("导出失败：未能编码任何帧", false);
         return;
     }
@@ -516,9 +607,12 @@ fn do_export(app: &mut App, only_selected: bool) {
     } else {
         let zip_name = format!("wapng-frames-{}x-{}.zip", count, fmt.ext());
         let bytes = render::make_zip(&entries);
-        render::write_file(&dir, &zip_name, &bytes).map(|_| ()).map_err(|e| e.to_string())
+        render::write_file(&dir, &zip_name, &bytes)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     };
 
+    let mut app = app().lock().unwrap();
     match result {
         Ok(()) => app.say(format!("已成功下载 {} 张图", count), true),
         Err(e) => app.say(format!("写入失败：{}", e), false),
@@ -627,10 +721,21 @@ fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: boo
         bottom: ch - 40,
     };
 
+    // 右侧纵向滚动条轨道（仅在内容溢出时绘制 / 可交互）
+    const SB_W: i32 = 12;
+    l.scrollbar = RECT {
+        left: l.grid.right - SB_W,
+        top: l.grid.top,
+        right: l.grid.right,
+        bottom: l.grid.bottom,
+    };
+
     let gap = 20;
     let card_w = 240;
     let card_h = 288;
-    let avail = (l.grid.right - l.grid.left).max(card_w);
+    // 卡片可用宽度让出滚动条轨道
+    let content_right = l.scrollbar.left - 8;
+    let avail = (content_right - l.grid.left).max(card_w);
     let cols = ((avail + gap) / (card_w + gap)).max(1);
     for i in 0..n_cards {
         let col = i as i32 % cols;
@@ -662,6 +767,33 @@ fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: boo
     let content_h = (rows * (card_h + gap) - gap).max(0);
     let view_h = (l.grid.bottom - l.grid.top).max(0);
     l.scroll_max = (content_h - view_h).max(0);
+    l.has_scroll = l.scroll_max > 0;
+
+    if l.has_scroll {
+        let track_h = (l.scrollbar.bottom - l.scrollbar.top).max(1);
+        let ratio = view_h as f32 / content_h as f32;
+        let thumb_h = ((track_h as f32) * ratio).clamp(24.0, track_h as f32) as i32;
+        let max_track = (track_h - thumb_h).max(0);
+        let frac = if l.scroll_max > 0 {
+            scroll as f32 / l.scroll_max as f32
+        } else {
+            0.0
+        };
+        let ty = l.scrollbar.top + (max_track as f32 * frac) as i32;
+        l.thumb = RECT {
+            left: l.scrollbar.left + 2,
+            top: ty,
+            right: l.scrollbar.right - 2,
+            bottom: ty + thumb_h,
+        };
+    } else {
+        l.thumb = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+    }
 
     l
 }
@@ -682,8 +814,8 @@ unsafe fn paint(hwnd: HWND) {
     FillRect(mdc, &rc, page);
     DeleteObject(page);
 
-    APP.with(|cell| {
-        let mut app = cell.borrow_mut();
+    {
+        let mut app = app().lock().unwrap();
 
         if app.f_title.is_null() {
             let face = wide("Microsoft YaHei UI");
@@ -968,6 +1100,17 @@ unsafe fn paint(hwnd: HWND) {
         SelectClipRgn(mdc, std::ptr::null_mut());
         DeleteObject(grid_rgn);
 
+        // ---- 右侧纵向滚动条（仅内容溢出时显示）
+        if l.has_scroll {
+            round_fill(mdc, &l.scrollbar, 6, C_LINE_SOFT);
+            let thumb_color = if app.drag_scroll || app.hover_thumb {
+                rgb(176, 183, 194)
+            } else {
+                C_BORDER
+            };
+            round_fill(mdc, &l.thumb, 6, thumb_color);
+        }
+
         // ---- 导出格式下拉列表（先铺不透明面板，避免网格卡片从间隙/圆角透出）
         if app.combo_open && !l.combo_items.is_empty() {
             let panel = RECT {
@@ -1023,7 +1166,7 @@ unsafe fn paint(hwnd: HWND) {
         );
 
         // ---- 气泡提示
-        if let Some((msg, ok)) = app.bubble_alive() {
+        if let Some((msg, ok)) = app.bubble_view() {
             let msg = msg.to_string();
             let tw = text_width(mdc, app.f_body, &msg) + 52;
             let bx = (cw - tw) / 2;
@@ -1046,7 +1189,7 @@ unsafe fn paint(hwnd: HWND) {
             tr.left += 44;
             text(mdc, app.f_body, &msg, &tr, C_CARD, false, true);
         }
-    });
+    }
 
     BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
     SelectObject(mdc, old_bmp);
@@ -1184,22 +1327,48 @@ unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
     (r.right, r.bottom)
 }
 
+/// 点击滚动条：命中滑块进入拖拽；命中轨道上/下空白按一页翻页。返回是否已消费该点击。
+unsafe fn on_scrollbar_down(hwnd: HWND, x: i32, y: i32) -> bool {
+    let (cw, ch) = client_size(hwnd);
+    let mut app = app().lock().unwrap();
+    let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
+    if !l.has_scroll || !hit(&l.scrollbar, x, y) {
+        return false;
+    }
+    if hit(&l.thumb, x, y) {
+        app.drag_scroll = true;
+        app.drag_start_y = y;
+        app.drag_start_scroll = app.scroll;
+        SetCapture(hwnd);
+    } else {
+        let view_h = l.grid.bottom - l.grid.top;
+        let next = if y < l.thumb.top {
+            app.scroll - view_h
+        } else {
+            app.scroll + view_h
+        };
+        app.scroll = next.clamp(0, l.scroll_max);
+    }
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+    true
+}
+
 unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
-    APP.with(|cell| {
-        let mut app = cell.borrow_mut();
-        let action = hit_action(&app.layout, x, y);
+    let action;
+    {
+        let mut app = app().lock().unwrap();
+        // 后台任务进行中：忽略一切点击，防止重复进入
+        if app.busy {
+            return;
+        }
+        action = hit_action(&app.layout, x, y);
 
         if app.combo_open && !matches!(action, Action::ComboPick(_) | Action::Combo) {
             app.combo_open = false;
         }
 
         match action {
-            Action::Zone => {
-                let files = pick_files(hwnd);
-                if !files.is_empty() {
-                    load_paths(&mut app, &files);
-                }
-            }
+            Action::Zone => {}
             Action::Card(i) => {
                 if let Some(f) = app.frames.get_mut(i) {
                     f.sel = !f.sel;
@@ -1213,14 +1382,43 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 app.fmt = ExportFormat::ALL[i];
                 app.combo_open = false;
             }
-            Action::Download => do_export(&mut app, true),
-            Action::Zip => do_export(&mut app, false),
+            Action::Download => {
+                app.busy = true;
+                app.say("正在导出，请稍候…", true);
+            }
+            Action::Zip => {
+                app.busy = true;
+                app.say("正在打包，请稍候…", true);
+            }
             Action::None => {
                 app.hover_card = None;
             }
         }
-    });
-    if APP.with(|c| c.borrow().bubble.is_some()) {
+    }
+
+    match action {
+        Action::Zone => {
+            // 文件对话框必须在 UI 线程弹出，解码再交给后台线程
+            let files = pick_files(hwnd);
+            if !files.is_empty() {
+                {
+                    let mut app = app().lock().unwrap();
+                    app.busy = true;
+                    app.say("正在解码，请稍候…", true);
+                }
+                spawn_worker(hwnd, WM_APP_LOAD_DONE, move || merge_load(decode_paths(&files)));
+            }
+        }
+        Action::Download => {
+            spawn_worker(hwnd, WM_APP_EXPORT_DONE, || do_export(true));
+        }
+        Action::Zip => {
+            spawn_worker(hwnd, WM_APP_EXPORT_DONE, || do_export(false));
+        }
+        _ => {}
+    }
+
+    if app().lock().unwrap().bubble.is_some() {
         SetTimer(hwnd, 2, 2200, None);
     }
     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1236,7 +1434,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            on_click(hwnd, x, y);
+            // 滚动条先消费点击；未命中再走常规控件/卡片逻辑
+            if !on_scrollbar_down(hwnd, x, y) {
+                on_click(hwnd, x, y);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let mut app = app().lock().unwrap();
+            if app.drag_scroll {
+                app.drag_scroll = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
             0
         }
         WM_MOUSEMOVE => {
@@ -1244,20 +1454,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let (cw, ch) = client_size(hwnd);
             let mut changed = false;
-            APP.with(|cell| {
-                let mut app = cell.borrow_mut();
+            {
+                let mut app = app().lock().unwrap();
                 let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
+
+                // 拖拽滑块：按滑块在轨道上的位移比例换算滚动位置
+                if app.drag_scroll {
+                    let track_h = (l.scrollbar.bottom - l.scrollbar.top).max(1);
+                    let thumb_h = (l.thumb.bottom - l.thumb.top).max(1);
+                    let max_track = (track_h - thumb_h).max(1);
+                    let dy = y - app.drag_start_y;
+                    let frac = dy as f32 / max_track as f32;
+                    let next = (app.drag_start_scroll + (frac * l.scroll_max as f32) as i32)
+                        .clamp(0, l.scroll_max);
+                    if next != app.scroll {
+                        app.scroll = next;
+                        changed = true;
+                    }
+                }
+
                 let inside = hit(&l.zone, x, y);
                 if inside != app.hover_zone {
                     app.hover_zone = inside;
                     changed = true;
                 }
-                let card = l.cards.iter().position(|r| hit(r, x, y));
+                // 滑块悬停高亮
+                let ht = l.has_scroll && hit(&l.thumb, x, y);
+                if ht != app.hover_thumb {
+                    app.hover_thumb = ht;
+                    changed = true;
+                }
+                // 悬停在滚动条轨道上时不判定卡片悬停
+                let over_bar = l.has_scroll && hit(&l.scrollbar, x, y);
+                let card = if over_bar {
+                    None
+                } else {
+                    l.cards.iter().position(|r| hit(r, x, y))
+                };
                 if card != app.hover_card {
                     app.hover_card = card;
                     changed = true;
                 }
-            });
+            }
             if changed {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -1268,8 +1506,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // 向上滚动 delta > 0，内容上移 => scroll 减小
             let steps = (delta / 120).clamp(-8, 8);
             let mut changed = false;
-            APP.with(|cell| {
-                let mut app = cell.borrow_mut();
+            {
+                let mut app = app().lock().unwrap();
                 let (cw, ch) = client_size(hwnd);
                 let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
                 let next = (app.scroll - steps * 48).clamp(0, l.scroll_max);
@@ -1277,7 +1515,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.scroll = next;
                     changed = true;
                 }
-            });
+            }
             // 只有真正滚动时才重绘，避免无效刷新造成闪烁
             if changed {
                 let mut full: RECT = std::mem::zeroed();
@@ -1288,13 +1526,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             if wp == 2 {
-                APP.with(|cell| {
-                    let mut app = cell.borrow_mut();
+                let mut app = app().lock().unwrap();
+                // 后台任务进行中：保留提示气泡，等完成消息再清除
+                if !app.busy {
                     app.bubble = None;
-                });
-                KillTimer(hwnd, 2);
+                    KillTimer(hwnd, 2);
+                }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+            0
+        }
+        WM_APP_LOAD_DONE | WM_APP_EXPORT_DONE => {
+            let mut app = app().lock().unwrap();
+            app.busy = false;
+            if app.bubble.is_some() {
+                SetTimer(hwnd, 2, 2200, None);
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
         WM_DESTROY => {
@@ -1353,11 +1601,12 @@ fn main() {
         // 支持把文件拖到 exe 图标上（或命令行传路径）直接打开
         let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
         if !args.is_empty() {
-            APP.with(|cell| {
-                let mut app = cell.borrow_mut();
-                load_paths(&mut app, &args);
-            });
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+            {
+                let mut app = app().lock().unwrap();
+                app.busy = true;
+                app.say("正在解码，请稍候…", true);
+            }
+            spawn_worker(hwnd, WM_APP_LOAD_DONE, move || merge_load(decode_paths(&args)));
         }
 
         let mut msg: MSG = std::mem::zeroed();
