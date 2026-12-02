@@ -215,11 +215,14 @@ unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, color: u32) {
 unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: i32, dashed: bool) {
     let pen = CreatePen(if dashed { PS_DASH } else { PS_SOLID }, width, color);
     let br = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
-    let op = SelectObject(hdc, pen);
+    // 先换笔再换刷，取回的旧对象要按相反顺序还原：
+    // ob 是旧笔刷、op 是旧笔，顺序错了会让 DC 里残留错误的 GDI 对象，
+    // 后续绘制/删除会触发访问冲突。
     let ob = SelectObject(hdc, br);
+    let op = SelectObject(hdc, pen);
     RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-    SelectObject(hdc, ob);
     SelectObject(hdc, op);
+    SelectObject(hdc, ob);
     DeleteObject(pen);
 }
 
@@ -359,7 +362,9 @@ unsafe fn draw_bitmap(hdc: HDC, x: i32, y: i32, tw: u32, th: u32, bgra: &[u8]) {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    SetStretchBltMode(hdc, HALFTONE);
+    // HALFTONE 模式要求 DC 里已选中一个单色画刷，否则 GDI 行为不稳定；
+    // 这里缩略图是 1:1 绘制，用默认的 COLORONCOLOR 即可。
+    SetStretchBltMode(hdc, COLORONCOLOR);
     StretchDIBits(
         hdc,
         x,
@@ -928,13 +933,14 @@ unsafe fn paint(hwnd: HWND) {
                 bottom: card.bottom - 41,
             };
             let pen = CreatePen(PS_SOLID, 1, C_LINE);
-            let op = SelectObject(mdc, pen);
             let nb = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
+            // 先换刷再换笔，按相反顺序还原（见 round_stroke 的说明）
             let ob = SelectObject(mdc, nb);
+            let op = SelectObject(mdc, pen);
             MoveToEx(mdc, line.left, line.top, std::ptr::null_mut());
             LineTo(mdc, line.right, line.top);
-            SelectObject(mdc, ob);
             SelectObject(mdc, op);
+            SelectObject(mdc, ob);
             DeleteObject(pen);
 
             let mut fr = *card;

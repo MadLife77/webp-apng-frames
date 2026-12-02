@@ -7,10 +7,3 @@ vendor/** -text
 *.png binary
 *.ico binary
 *.exe binary
-
-# 源码统一按 LF 存储，检出时转为平台行尾
-*.rs text eol=lf
-*.toml text eol=lf
-*.py text eol=lf
-*.yml text eol=lf
-*.md text eol=lf
