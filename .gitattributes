@@ -1,0 +1,16 @@
+# vendor/ 下的文件参与 cargo 的 .cargo-checksum.json 校验，
+# 任何行尾转换都会导致 checksum 不匹配、构建失败。
+# Windows runner 默认 core.autocrlf=true，这里强制按二进制原样检出。
+vendor/** -text
+
+# 二进制资源不做任何转换
+*.png binary
+*.ico binary
+*.exe binary
+
+# 源码统一按 LF 存储，检出时转为平台行尾
+*.rs text eol=lf
+*.toml text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
