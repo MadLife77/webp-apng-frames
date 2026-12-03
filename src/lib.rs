@@ -7,6 +7,7 @@
 //!
 //! [`run`] 是三层之上的编排层，命令行与后续 GUI 共用它。
 
+pub mod cli;
 pub mod decode;
 #[cfg(windows)]
 pub mod diag;
@@ -14,6 +15,8 @@ pub mod export;
 pub mod format;
 #[cfg(windows)]
 pub mod gdi;
+#[cfg(windows)]
+pub mod gui;
 pub mod render;
 
 use std::path::{Path, PathBuf};

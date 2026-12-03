@@ -14,8 +14,7 @@ WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
 | 文件 | 说明 |
 |---|---|
-| `wapng-gui.exe` | 图形界面版（双击运行） |
-| `wapng-split.exe` | 命令行版 |
+| `wapng-split.exe` | **单文件版**：双击即图形界面；加 `--cli` 参数走命令行 |
 
 ## 已知问题：加速器 / 录屏工具注入导致闪退（环境级）
 
@@ -24,7 +23,7 @@ WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 >
 > 1. **完全退出**游戏加快 / 其它加速器 / 录屏工具（托盘图标右键退出，不是关窗口）；
 > 2. 或在它们里关闭「游戏内覆盖 / Overlay / 进程注入」类开关；
-> 3. 或把 `wapng-gui.exe` 加入它们的排除名单。
+> 3. 或把 `wapng-split.exe` 加入它们的排除名单。
 >
 > v1.1.0 起（v1.1.1 补充了实测结论），程序启动时会**只读**检测这类注入并在界面上给出提示；
 > 它**不会**卸载、修改或屏蔽任何系统文件。
@@ -58,27 +57,39 @@ WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 | 编排 | `src/lib.rs` | `run()` + `Progress` 事件，CLI 与 GUI 共用 |
 | GDI 封装 | `src/gdi.rs` | RAII 守卫：选入 -> 逆序还原 -> 删除，杜绝 DC 残留野对象 |
 | 环境诊断 | `src/diag.rs` | 只读枚举已加载模块，识别覆盖层注入 |
-| 界面 | `src/bin/wapng-gui.rs` | GDI 自绘窗口；后台线程 + 世代号消息回贴；`build.rs` 嵌入图标与版本资源 |
+| 界面 | `src/gui.rs` | GDI 自绘窗口；后台线程 + 世代号消息回贴；**拖拽上传**（`DragAcceptFiles` + `WM_DROPFILES`）；`build.rs` 嵌入图标与版本资源 |
+| 命令行 | `src/cli.rs` | 命令行模式的参数解析与输出 |
+| 入口 | `src/main.rs` | 单一 exe：按参数决定走图形界面还是命令行 |
 
-## 命令行
+## 两种用法（同一个 exe）
+
+发行包里只有**一个** `wapng-split.exe`，它按参数决定走哪条路：
+
+| 怎么启动 | 走哪条路 |
+|---|---|
+| 双击（无参数） | 图形界面 |
+| 双击时带上文件路径 / 把文件拖到 exe 图标上 | 图形界面，并直接打开该文件 |
+| `wapng-split.exe --cli <输入文件> [输出目录]` | 命令行分解 |
+| `wapng-split.exe --help` / `--version` | 帮助 / 版本号 |
+
+命令行模式下输出目录缺省为 `<输入名>_frames`。
 
 ```bash
-wapng-split <输入.webp|.png> [输出目录]
+wapng-split --cli <输入.webp|.png> [输出目录]
 ```
-
-输出目录缺省为 `<输入名>_frames`。
 
 ## 图形界面
 
 ```bash
-cargo run --release --bin wapng-gui -- <输入.webp|.png>
+cargo run --release -- <输入.webp|.png>
 ```
 
-- 上传：点击选择 / 拖拽 / `Ctrl+V` 粘贴，支持批量（单次上限 100 个文件）
+- 上传：**拖拽文件到上传框** / 点击选择 / `Ctrl+V` 粘贴，支持批量（单次上限 100 个文件）
 - 导出格式：PNG（无损）/ JPEG（有损）/ WebP（有损）/ WebP（无损）
 - 「下载选中」逐帧写出，「打包全部为 ZIP」打包全部帧
 - 默认导出目录：`%USERPROFILE%\Downloads\webp_apng`（首次导出时自动创建）
 - 解码与导出均在后台线程完成，导入期间界面保持可响应
+- 拖拽文件悬停在窗口上时，上传框会高亮提示「可以松手」
 
 ## 帧参数
 
@@ -124,7 +135,7 @@ CI（`.github/workflows/ci.yml`）发行流水线调用同一个脚本，并额�
 
 ```powershell
 pwsh -File tests/smoke.ps1                       # 连启 30 轮，断言无异常退出
-pwsh -File tests/smoke.ps1 -ExePath dist\wapng-split-v1.1.1\wapng-gui.exe
+pwsh -File tests/smoke.ps1 -ExePath dist\wapng-split-v1.2.0\wapng-split.exe
 ```
 
 脚本同时轮询窗口 `Responding` 状态，用于发现「导入大文件时 UI 线程被阻塞」。

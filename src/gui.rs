@@ -1,8 +1,9 @@
 //! WebP / APNG 帧分解工具 —— Win32 桌面界面。
 //!
 //! 复用 `wapng_split` 的 format / decode / render 三层，只负责绘制与输入。
-
-#![windows_subsystem = "windows"]
+//!
+//! 作为库模块存在，`src/main.rs` 决定是走图形界面还是命令行，
+//! 最终只产出一个 exe。
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -20,12 +21,13 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use wapng_split::decode;
-use wapng_split::format;
-use wapng_split::gdi;
-use wapng_split::render::{self, ExportFormat};
+use crate::decode;
+use crate::format;
+use crate::gdi;
+use crate::render::{self, ExportFormat};
 
 // ---------------------------------------------------------------- 颜色
 
@@ -127,6 +129,8 @@ struct App {
     bubble: Option<(String, bool, Instant)>,
     combo_open: bool,
     hover_zone: bool,
+    /// 鼠标正拖着文件悬停在窗口上（用于高亮上传区）
+    drag_over: bool,
     hover_card: Option<usize>,
     scroll: i32,
     /// 滚动条拖拽状态
@@ -141,6 +145,8 @@ struct App {
     f_title: *mut c_void,
     f_body: *mut c_void,
     f_small: *mut c_void,
+    /// 加粗的小号字体：上传区下方说明文字用
+    f_small_bold: *mut c_void,
     f_icon: *mut c_void,
 }
 
@@ -164,6 +170,7 @@ impl App {
             bubble: None,
             combo_open: false,
             hover_zone: false,
+            drag_over: false,
             hover_card: None,
             scroll: 0,
             drag_scroll: false,
@@ -176,6 +183,7 @@ impl App {
             f_title: std::ptr::null_mut(),
             f_body: std::ptr::null_mut(),
             f_small: std::ptr::null_mut(),
+            f_small_bold: std::ptr::null_mut(),
             f_icon: std::ptr::null_mut(),
         }
     }
@@ -225,6 +233,14 @@ fn app() -> &'static Mutex<App> {
 /// 后台任务完成后回贴给 UI 线程的自定义消息
 const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
 const WM_APP_EXPORT_DONE: u32 = WM_APP + 2;
+
+/// 拖拽进入 / 离开窗口。
+///
+/// windows-sys 0.61 没有导出这两个常量（只有 `WM_DROPFILES`），
+/// 这里按 winuser.h 的官方取值补上：
+/// `WM_DRAGENTER = 0x0213`、`WM_DRAGLEAVE = 0x0214`。
+const WM_DRAGENTER: u32 = 0x0213;
+const WM_DRAGLEAVE: u32 = 0x0214;
 
 /// 后台任务的「世代号」。
 ///
@@ -295,7 +311,7 @@ fn fatal_msg(title: &str, detail: &str) {
 /// 只做只读枚举。**不**卸载、不修改、不屏蔽任何工作区外的系统文件 ——
 /// 那属于系统级处置，应由用户在对应软件里自行关闭覆盖层功能。
 fn injection_note() -> Option<String> {
-    let scan = wapng_split::diag::scan_injected_modules();
+    let scan = crate::diag::scan_injected_modules();
     if !scan.ok {
         return None;
     }
@@ -761,6 +777,64 @@ unsafe fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
     }
 }
 
+// ---------------------------------------------------------------- 拖拽上传
+
+/// 从 HDROP 里取出被拖进来的所有文件路径。
+///
+/// `DragQueryFileW` 的 iFile 索引从 0 开始，返回 0xFFFFFFFF 表示到头。
+unsafe fn dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let len = DragQueryFileW(hdrop, index, std::ptr::null_mut(), 0);
+        if len == 0 || len == u32::MAX {
+            break;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = DragQueryFileW(hdrop, index, buf.as_mut_ptr(), buf.len() as u32);
+        if got == 0 || got == u32::MAX {
+            index += 1;
+            continue;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if end > 0 {
+            out.push(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
+        }
+        index += 1;
+    }
+    out
+}
+
+/// 处理 WM_DROPFILES：取出文件并交给后台解码。
+///
+/// 拖拽是本程序对外的主要上传入口之一，必须真的能用：
+/// 之前完全没有调用 `DragAcceptFiles`，窗口根本不接受拖放，
+/// 鼠标指针会显示禁止标识。
+unsafe fn on_drop_files(hwnd: HWND, hdrop: HDROP) {
+    let files = dropped_files(hdrop);
+    // HDROP 必须被释放，否则每次拖放都会泄漏一个 shell 对象
+    DragFinish(hdrop);
+
+    {
+        let app = app().lock().unwrap();
+        if app.busy {
+            return;
+        }
+    }
+
+    if files.is_empty() {
+        return;
+    }
+
+    {
+        let mut app = app().lock().unwrap();
+        app.busy = true;
+        app.say("正在解码，请稍候…", true);
+    }
+    spawn_worker(hwnd, WM_APP_LOAD_DONE, move || merge_load(decode_paths(&files)));
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
 // ---------------------------------------------------------------- 绘制
 
 fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: bool) -> Layout {
@@ -924,6 +998,8 @@ unsafe fn paint(hwnd: HWND) {
             app.f_title = CreateFontW(F_TITLE, 0, 0, 0, 700, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
             app.f_body = CreateFontW(F_BODY, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
             app.f_small = CreateFontW(F_SMALL, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
+            // 上传区下方说明文字用加粗版本（字重 700）
+            app.f_small_bold = CreateFontW(F_SMALL, 0, 0, 0, 700, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
             app.f_icon = CreateFontW(F_ICON, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
         }
 
@@ -931,18 +1007,20 @@ unsafe fn paint(hwnd: HWND) {
         app.layout = compute_layout(cw, ch, n, app.scroll, app.combo_open);
         let l = &app.layout;
 
-        // ---- 上传区（白底大卡片 + 细灰虚线边框，悬停时淡蓝底 + 蓝色虚线 + 蓝色图标）
-        round_fill(mdc, &l.zone, R_ZONE, if app.hover_zone { C_BLUE_BG } else { C_CARD });
+        // ---- 上传区（白底大卡片 + 细灰虚线边框，悬停/拖入时淡蓝底 + 蓝色虚线 + 蓝色图标）
+        // 拖入文件时同样高亮，给用户明确的「可以松手」反馈
+        let zone_active = app.hover_zone || app.drag_over;
+        round_fill(mdc, &l.zone, R_ZONE, if zone_active { C_BLUE_BG } else { C_CARD });
         round_stroke(
             mdc,
             &l.zone,
             R_ZONE,
-            if app.hover_zone { C_BLUE } else { C_BORDER },
+            if zone_active { C_BLUE } else { C_BORDER },
             1,
             true,
         );
 
-        let zone_color = if app.hover_zone { C_BLUE } else { C_MUTED };
+        let zone_color = if zone_active { C_BLUE } else { C_MUTED };
         let center = l.zone.left + (l.zone.right - l.zone.left) / 2;
 
         let ic = RECT {
@@ -973,7 +1051,8 @@ unsafe fn paint(hwnd: HWND) {
                 right: l.zone.right,
                 bottom: l.zone.top + 190 + i as i32 * 28,
             };
-            text(mdc, app.f_small, s, &lr, C_TEXT, true, true);
+            // 说明文字加粗
+            text(mdc, app.f_small_bold, s, &lr, C_TEXT, true, true);
         }
 
         // 带键帽的第四行：也可直接 [Ctrl+V] 粘贴图片
@@ -981,9 +1060,9 @@ unsafe fn paint(hwnd: HWND) {
         let a = "也可直接";
         let key = "Ctrl+V";
         let b = "粘贴图片";
-        let wa = text_width(mdc, app.f_small, a);
-        let wk = text_width(mdc, app.f_small, key);
-        let wb = text_width(mdc, app.f_small, b);
+        let wa = text_width(mdc, app.f_small_bold, a);
+        let wk = text_width(mdc, app.f_small_bold, key);
+        let wb = text_width(mdc, app.f_small_bold, b);
         let kbox = wk + 12;
         let total = wa + 8 + kbox + 8 + wb;
         let mut x = center - total / 2;
@@ -993,7 +1072,7 @@ unsafe fn paint(hwnd: HWND) {
             right: x + wa + 4,
             bottom: y + 26,
         };
-        text(mdc, app.f_small, a, &ar, C_TEXT, false, true);
+        text(mdc, app.f_small_bold, a, &ar, C_TEXT, false, true);
         x += wa + 8;
         let kr = RECT {
             left: x,
@@ -1002,7 +1081,7 @@ unsafe fn paint(hwnd: HWND) {
             bottom: y + 25,
         };
         round_fill(mdc, &kr, R_PILL, C_PILL);
-        text(mdc, app.f_small, key, &kr, C_TEXT, true, true);
+        text(mdc, app.f_small_bold, key, &kr, C_TEXT, true, true);
         x += kbox + 8;
         let br = RECT {
             left: x,
@@ -1010,7 +1089,7 @@ unsafe fn paint(hwnd: HWND) {
             right: x + wb + 4,
             bottom: y + 26,
         };
-        text(mdc, app.f_small, b, &br, C_TEXT, false, true);
+        text(mdc, app.f_small_bold, b, &br, C_TEXT, false, true);
 
         // ---- 信息胶囊
         let dims = if app.canvas_w == 0 {
@@ -1632,6 +1711,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        // ---- 拖拽上传
+        WM_DROPFILES => {
+            on_drop_files(hwnd, lp as HDROP);
+            0
+        }
+        WM_DRAGENTER => {
+            // 只接受「至少拖了一个文件」的情况，拖目录进来不算
+            // DragQueryFileW 返回 u32：非 0 表示有文件，0xFFFFFFFF 表示查询失败
+            let count = DragQueryFileW(lp as HDROP, 0xFFFFFFFF, std::ptr::null_mut(), 0);
+            let has_files = count != 0 && count != u32::MAX;
+            if has_files {
+                let mut app = app().lock().unwrap();
+                if !app.drag_over {
+                    app.drag_over = true;
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            // 返回非 0 表示允许放下
+            if has_files { 1 } else { 0 }
+        }
+        WM_DRAGLEAVE => {
+            {
+                let mut app = app().lock().unwrap();
+                if app.drag_over {
+                    app.drag_over = false;
+                }
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
         WM_TIMER => {
             if wp == 2 {
                 let mut app = app().lock().unwrap();
@@ -1672,7 +1781,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 // ---------------------------------------------------------------- 入口
 
-fn main() {
+/// 启动图形界面（阻塞直到窗口关闭）。
+pub fn run() {
+    let files: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    run_with_files(files)
+}
+
+/// 启动图形界面，并在启动时直接打开给定文件（阻塞直到窗口关闭）。
+pub fn run_with_files(files: Vec<PathBuf>) {
     unsafe {
         // 声明 Per-Monitor V2 DPI 感知：避免高缩放比例下整窗被系统位图拉伸导致边缘/文字发虚
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1728,6 +1844,10 @@ fn main() {
             fatal_msg("无法创建主窗口", &detail);
             return;
         }
+        // 允许把文件拖到窗口上（必须显式开启，否则拖放被系统拒绝，
+        // 鼠标指针会显示禁止标识）
+        DragAcceptFiles(hwnd, 1);
+
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
@@ -1740,7 +1860,7 @@ fn main() {
         }
 
         // 支持把文件拖到 exe 图标上（或命令行传路径）直接打开
-        let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+        let args: Vec<PathBuf> = files;
         if !args.is_empty() {
             {
                 let mut app = app().lock().unwrap();

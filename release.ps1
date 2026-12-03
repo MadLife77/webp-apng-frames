@@ -43,16 +43,13 @@ if (-not $SkipBuild) {
 }
 
 # ---- 2. 新鲜度闸门：产物必须比所有源码新 ----
-$gui = 'target\release\wapng-gui.exe'
-$cli = 'target\release\wapng-split.exe'
-foreach ($exe in @($gui, $cli)) {
-    if (-not (Test-Path $exe)) { throw "缺少产物：$exe" }
-}
-$exeTime = (Get-Item $gui).LastWriteTime
+$exe = 'target\release\wapng-split.exe'
+if (-not (Test-Path $exe)) { throw "缺少产物：$exe" }
+$exeTime = (Get-Item $exe).LastWriteTime
 $newestSrc = Get-ChildItem 'src' -Recurse -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($newestSrc -and $exeTime -lt $newestSrc.LastWriteTime) {
     throw ("产物比源码旧：{0} ({1}) < {2} ({3})。请先重新构建。" -f `
-        $gui, $exeTime, $newestSrc.Name, $newestSrc.LastWriteTime)
+        $exe, $exeTime, $newestSrc.Name, $newestSrc.LastWriteTime)
 }
 Write-Host ("==> 新鲜度检查通过（产物 {0} >= 最新源码 {1} {2}）" -f $exeTime, $newestSrc.Name, $newestSrc.LastWriteTime) -ForegroundColor Green
 
@@ -61,8 +58,8 @@ $stage = Join-Path 'dist' $stageName
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-Copy-Item $gui (Join-Path $stage 'wapng-gui.exe')
-Copy-Item $cli (Join-Path $stage 'wapng-split.exe')
+Copy-Item $exe (Join-Path $stage 'wapng-split.exe')
+
 Copy-Item 'LICENSE' $stage
 Copy-Item 'README.md' $stage
 
@@ -78,7 +75,6 @@ Write-Host ''
 Write-Host '==> SHA256：' -ForegroundColor Cyan
 $hashes = [ordered]@{}
 foreach ($f in @(
-    (Join-Path $stage 'wapng-gui.exe'),
     (Join-Path $stage 'wapng-split.exe'),
     $zip
 )) {
@@ -96,7 +92,6 @@ $manifest = [ordered]@{
     stage     = $stage
     zip       = $zip
     files     = @(
-        [ordered]@{ path = (Join-Path $stage 'wapng-gui.exe');   sha256 = $hashes[(Join-Path $stage 'wapng-gui.exe')] }
         [ordered]@{ path = (Join-Path $stage 'wapng-split.exe'); sha256 = $hashes[(Join-Path $stage 'wapng-split.exe')] }
         [ordered]@{ path = $zip;                                sha256 = $hashes[$zip] }
     )

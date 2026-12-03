@@ -9,7 +9,7 @@
       2. 大文件导入时「未响应」—— 断言加载期间窗口 Responding=True。
 
 .PARAMETER ExePath
-    被测 GUI 可执行文件路径。默认 target\release\wapng-gui.exe。
+    被测可执行文件路径。默认 target\release\wapng-split.exe（图形界面与命令行合一的单文件 exe）。
 
 .PARAMETER Rounds
     连启轮数，默认 30。
@@ -19,7 +19,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$ExePath = 'target\release\wapng-gui.exe',
+    [string]$ExePath = 'target\release\wapng-split.exe',
     [int]$Rounds = 30,
     [string]$Fixture = 'fixtures\anim.webp'
 )

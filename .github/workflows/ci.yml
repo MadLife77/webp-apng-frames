@@ -48,7 +48,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          ./tests/smoke.ps1 -ExePath "dist/wapng-split-${{ github.ref_name }}/wapng-gui.exe"
+          ./tests/smoke.ps1 -ExePath "dist/wapng-split-${{ github.ref_name }}/wapng-split.exe"
 
       # 校验：dist 目录里的 exe 与 zip 内的 exe 必须是同一份文件。
       - name: Verify dist dir and zip come from the same build
@@ -57,20 +57,20 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = "dist/wapng-split-${{ github.ref_name }}"
           $zip  = "dist/wapng-split-${{ github.ref_name }}.zip"
-          if (-not (Test-Path "$stage/wapng-gui.exe")) { throw "缺少 $stage/wapng-gui.exe" }
+          if (-not (Test-Path "$stage/wapng-split.exe")) { throw "缺少 $stage/wapng-split.exe" }
           if (-not (Test-Path $zip)) { throw "缺少 $zip" }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $a = (Get-FileHash "$stage/wapng-gui.exe" -Algorithm SHA256).Hash
+          $a = (Get-FileHash "$stage/wapng-split.exe" -Algorithm SHA256).Hash
           $z = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
           try {
-            $entry = $z.Entries | Where-Object { $_.FullName -like '*wapng-gui.exe' } | Select-Object -First 1
-            if (-not $entry) { throw "ZIP 里没有 wapng-gui.exe" }
+            $entry = $z.Entries | Where-Object { $_.FullName -like '*wapng-split.exe' } | Select-Object -First 1
+            if (-not $entry) { throw "ZIP 里没有 wapng-split.exe" }
             $tmp = [System.IO.Path]::GetTempFileName()
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
             $b = (Get-FileHash $tmp -Algorithm SHA256).Hash
             Remove-Item $tmp -Force
           } finally { $z.Dispose() }
-          if ($a -ne $b) { throw "dist 目录与 ZIP 里的 wapng-gui.exe 不是同一份构建（$a vs $b）" }
+          if ($a -ne $b) { throw "dist 目录与 ZIP 里的 wapng-split.exe 不是同一份构建（$a vs $b）" }
           Write-Host "OK  dist 与 ZIP 同源：$a"
 
       - name: Publish release
