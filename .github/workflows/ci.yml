@@ -3,6 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # tag 推送也必须触发：release job 靠 `startsWith(github.ref, 'refs/tags/v')`
+    # 识别发行事件。只写 branches 时，push tag 不会产生任何 run，
+    # release job 将永远被跳过（v1.0 的 Release 就是因此只能手工发布）。
+    tags: ['v*']
   pull_request:
     branches: [main]
 
