@@ -1,4 +1,4 @@
-# wapng-split v1.1.0
+# wapng-split v1.1.1
 
 WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
@@ -10,7 +10,7 @@ WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
 发行版页面：<https://github.com/MadLife77/webp-apng-frames/releases/latest>
 
-`wapng-split-v1.1.0.zip` 内含：
+`wapng-split-v1.1.1.zip` 内含：
 
 | 文件 | 说明 |
 |---|---|
@@ -26,13 +26,26 @@ WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 > 2. 或在它们里关闭「游戏内覆盖 / Overlay / 进程注入」类开关；
 > 3. 或把 `wapng-gui.exe` 加入它们的排除名单。
 >
-> v1.1.0 起，程序启动时会**只读**检测这类注入并在界面上给出提示；
+> v1.1.0 起（v1.1.1 补充了实测结论），程序启动时会**只读**检测这类注入并在界面上给出提示；
 > 它**不会**卸载、修改或屏蔽任何系统文件。
 >
 > 判定依据：崩溃故障模块为 `%LOCALAPPDATA%\GamePPSdk\*\GPP64.dll`，
 > 同一机器上与本项目无关的其它 GUI 程序也在同一 DLL 同一偏移崩溃
 > （近 30 天共 215 次）；本程序导入表不含该 DLL 且全部为 DELAY-LOAD；
-> 命令行版从不崩溃；改名后运行仍崩溃。详见 `RELEASE_NOTES.md`。
+> 命令行版从不崩溃；改名后运行仍崩溃。
+>
+> **为什么不在程序里直接拦截？** 这条路**实测过**，走不通：
+>
+> - Windows 官方的镜像加载白名单（`ProcessImageLoadPolicy`，最对口的手段）
+>   在本机**无法配置**（带真实白名单时返回 `ERROR_INVALID_PARAMETER`，
+>   而能被接受的空策略并不拦截任何东西）；
+> - 注入**发生在 `main()` 之后** —— 时机探针显示 `main()` 入口时进程内只有
+>   7 个系统模块、没有任何 `GPP*`，应用侧「预先设防」来不及；
+> - 对已注入的 DLL 调 `FreeLibrary` 卸载**反而更危险**：它挂着全局钩子，
+>   卸载会让钩子指向已释放的代码；
+> - 「检测到就退出」只能自保，代价是让程序在用户机器上一开就退。
+>
+> 完整实验记录（含错误码与对照结果）见 `RELEASE_NOTES.md`。
 
 ## 分层
 
@@ -111,7 +124,7 @@ CI（`.github/workflows/ci.yml`）发行流水线调用同一个脚本，并额�
 
 ```powershell
 pwsh -File tests/smoke.ps1                       # 连启 30 轮，断言无异常退出
-pwsh -File tests/smoke.ps1 -ExePath dist\wapng-split-v1.1.0\wapng-gui.exe
+pwsh -File tests/smoke.ps1 -ExePath dist\wapng-split-v1.1.1\wapng-gui.exe
 ```
 
 脚本同时轮询窗口 `Responding` 状态，用于发现「导入大文件时 UI 线程被阻塞」。

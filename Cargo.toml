@@ -1,6 +1,6 @@
 [package]
 name = "wapng-split"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "WebP / APNG 动画帧分解工具"
 build = "build.rs"
