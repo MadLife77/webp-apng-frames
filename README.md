@@ -45,7 +45,7 @@ cargo run --release --bin wapng-gui -- <输入.webp|.png>
 - 上传：点击选择 / 拖拽 / `Ctrl+V` 粘贴，支持批量
 - 导出格式：PNG（无损）/ JPEG（有损）/ WebP（有损）/ WebP（无损）
 - 「下载选中」逐帧写出，「打包全部为 ZIP」打包全部帧
-- 默认导出目录：`%USERPROFILE%\Downloads\新建文件夹`
+- 默认导出目录：`%USERPROFILE%\Downloads\webp_apng`（首次导出时自动创建）
 
 ## 帧参数
 

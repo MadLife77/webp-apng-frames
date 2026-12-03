@@ -209,7 +209,7 @@ impl App {
 
 fn default_out_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
-    PathBuf::from(home).join("Downloads").join("新建文件夹")
+    PathBuf::from(home).join("Downloads").join("webp_apng")
 }
 
 static APP: OnceLock<Mutex<App>> = OnceLock::new();
