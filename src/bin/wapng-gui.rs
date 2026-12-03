@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -24,6 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use wapng_split::decode;
 use wapng_split::format;
+use wapng_split::gdi;
 use wapng_split::render::{self, ExportFormat};
 
 // ---------------------------------------------------------------- 颜色
@@ -135,6 +136,8 @@ struct App {
     hover_thumb: bool,
     layout: Layout,
     busy: bool,
+    /// 当前正在运行的后台任务世代号；完成消息的世代与之不符则丢弃
+    task_epoch: u64,
     f_title: *mut c_void,
     f_body: *mut c_void,
     f_small: *mut c_void,
@@ -169,6 +172,7 @@ impl App {
             hover_thumb: false,
             layout: Layout::default(),
             busy: false,
+            task_epoch: 0,
             f_title: std::ptr::null_mut(),
             f_body: std::ptr::null_mut(),
             f_small: std::ptr::null_mut(),
@@ -222,24 +226,81 @@ fn app() -> &'static Mutex<App> {
 const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
 const WM_APP_EXPORT_DONE: u32 = WM_APP + 2;
 
+/// 后台任务的「世代号」。
+///
+/// 每次启动一个新任务就自增，并随完成消息一起回传。UI 收到消息时比对
+/// `wParam` 里的世代号：只有与当前世代一致的消息才被采纳。
+///
+/// 这解决了一个真实存在的竞态：若用户在任务 A 未完成时又触发了任务 B
+/// （例如窗口被最小化/恢复、系统重发消息），A 的完成消息可能晚于 B 到达；
+/// 旧实现只按消息类型处理，A 的迟到消息会把 B 的结果覆盖掉，
+/// 表现为「界面显示的帧数/导出结果对不上」。世代号让过期消息被安全丢弃。
+fn next_task_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static EPOCH: AtomicU64 = AtomicU64::new(1);
+    EPOCH.fetch_add(1, Ordering::SeqCst)
+}
+
 /// 把解码/导出等重活放到后台线程执行；完成后通过 PostMessage 通知 UI 刷新。
 /// 任务内部必须自行用短临界区访问全局状态，不能全程持有 App 锁，
 /// 否则 UI 线程会在 lock() 上阻塞、窗口照样被判为「未响应」。
+///
+/// 世代号随消息回传；UI 侧据此丢弃过期消息（见 `next_task_epoch`）。
+/// 任务 panic 不会让 `busy` 卡在 true：无论正常结束还是 panic，都会回贴完成消息。
 fn spawn_worker(hwnd: HWND, done_msg: u32, work: impl FnOnce() + Send + 'static) {
     // HWND 是裸指针，本身不 Send；转成 isize 跨线程传递，回贴时再还原
     let hwnd = hwnd as isize;
+    let epoch = next_task_epoch();
+    // 记录「当前认可的任务世代」：只有这一代的消息会被 UI 采纳。
+    if let Ok(mut guard) = app().lock() {
+        guard.task_epoch = epoch;
+    }
     std::thread::spawn(move || {
-        work();
+        // 用 catch_unwind 兜住 panic，保证 busy 一定被复位、消息一定被回贴，
+        // 否则一次 panic 就会让界面永远停在「正在处理…」而无法再次操作。
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
         if let Ok(mut guard) = app().lock() {
             guard.busy = false;
         }
         unsafe {
-            PostMessageW(hwnd as HWND, done_msg, 0, 0);
+            PostMessageW(hwnd as HWND, done_msg, epoch as WPARAM, 0);
         }
     });
 }
 
 // ---------------------------------------------------------------- 小工具
+
+/// 弹出致命错误对话框。
+///
+/// v1.0 在建窗失败时静默 `return`，用户只看到「双击后什么都没发生」。
+/// 有了这个对话框，启动失败至少是可读、可上报的。
+fn fatal_msg(title: &str, detail: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, MB_TOPMOST,
+    };
+    let t = wide(title);
+    let d = wide(detail);
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            d.as_ptr(),
+            t.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+}
+
+/// 环境诊断：若检测到已注入本进程的覆盖层 DLL，返回一句用户可读的提示。
+///
+/// 只做只读枚举。**不**卸载、不修改、不屏蔽任何工作区外的系统文件 ——
+/// 那属于系统级处置，应由用户在对应软件里自行关闭覆盖层功能。
+fn injection_note() -> Option<String> {
+    let scan = wapng_split::diag::scan_injected_modules();
+    if !scan.ok {
+        return None;
+    }
+    scan.notice()
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -249,38 +310,56 @@ fn hit(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+/// 实心圆角矩形。
+///
+/// 画刷与画笔都走 `gdi` 守卫：选入顺序 -> 还原顺序 -> 删除顺序由 RAII 保证，
+/// 不会像 v1.0 那样把「取回的旧对象」和「新建的对象」混在一起还原/删除。
 unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, color: u32) {
-    let br = CreateSolidBrush(color);
-    let pen = CreatePen(PS_NULL, 0, 0);
-    let ob = SelectObject(hdc, br);
-    let op = SelectObject(hdc, pen);
+    let Ok(brush) = gdi::SolidBrush::new(color) else {
+        return;
+    };
+    let Ok(pen) = gdi::GdiPen::new(PS_NULL, 0, 0) else {
+        return;
+    };
+    let Ok(_brush) = brush.select(hdc) else {
+        return;
+    };
+    let Ok(_pen) = pen.select(hdc) else {
+        return;
+    };
     RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-    SelectObject(hdc, ob);
-    SelectObject(hdc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
 }
 
+/// 圆角矩形描边。
+///
+/// 画笔先建、NULL_BRUSH 是库存对象（不可删），两者都选入 DC；
+/// 守卫按逆序还原：先还原画笔，再还原画刷。
 unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: i32, dashed: bool) {
-    let pen = CreatePen(if dashed { PS_DASH } else { PS_SOLID }, width, color);
-    let br = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
-    // 先换笔再换刷，取回的旧对象要按相反顺序还原：
-    // ob 是旧笔刷、op 是旧笔，顺序错了会让 DC 里残留错误的 GDI 对象，
-    // 后续绘制/删除会触发访问冲突。
-    let ob = SelectObject(hdc, br);
-    let op = SelectObject(hdc, pen);
+    let Ok(pen) = gdi::GdiPen::new(if dashed { PS_DASH } else { PS_SOLID }, width, color) else {
+        return;
+    };
+    let nb = gdi::null_brush();
+    let Ok(_brush) = (unsafe { gdi::Selected::new_borrowed(hdc, nb) }) else {
+        return;
+    };
+    let Ok(_pen) = pen.select(hdc) else {
+        return;
+    };
     RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-    SelectObject(hdc, op);
-    SelectObject(hdc, ob);
-    DeleteObject(pen);
 }
 
 /// 下拉箭头：折线箭头，up 为真时朝上，否则朝下。
 unsafe fn chevron(hdc: HDC, cx: i32, cy: i32, half: i32, color: u32, up: bool) {
-    let pen = CreatePen(PS_SOLID, 2, color);
-    let ob = SelectObject(hdc, pen);
-    let nb = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
-    let obr = SelectObject(hdc, nb);
+    let Ok(pen) = gdi::GdiPen::new(PS_SOLID, 2, color) else {
+        return;
+    };
+    let nb = gdi::null_brush();
+    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, nb) else {
+        return;
+    };
+    let Ok(_pen) = pen.select(hdc) else {
+        return;
+    };
     let (p1, p2, p3) = if up {
         (
             POINT { x: cx - half, y: cy + 2 },
@@ -297,9 +376,6 @@ unsafe fn chevron(hdc: HDC, cx: i32, cy: i32, half: i32, color: u32, up: bool) {
     MoveToEx(hdc, p1.x, p1.y, std::ptr::null_mut());
     LineTo(hdc, p2.x, p2.y);
     LineTo(hdc, p3.x, p3.y);
-    SelectObject(hdc, obr);
-    SelectObject(hdc, ob);
-    DeleteObject(pen);
 }
 
 unsafe fn text(
@@ -311,7 +387,14 @@ unsafe fn text(
     center: bool,
     vcenter: bool,
 ) {
-    let old = SelectObject(hdc, font);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        // DrawTextW 传 cchText=0 会当成空结尾字符串读取，悬空指针会崩溃
+        return;
+    }
+    let Ok(_font) = gdi::SelectedFont::new(hdc, font as HGDIOBJ) else {
+        return;
+    };
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, color);
     let mut flags = DT_SINGLELINE | DT_NOPREFIX;
@@ -322,24 +405,18 @@ unsafe fn text(
         flags |= DT_VCENTER;
     }
     let mut rect = *r;
-    let w: Vec<u16> = s.encode_utf16().collect();
-    if w.is_empty() {
-        // DrawTextW 传 cchText=0 会当成空结尾字符串读取，悬空指针会崩溃
-        SelectObject(hdc, old);
-        return;
-    }
     DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rect, flags);
-    SelectObject(hdc, old);
 }
 
 fn text_width(hdc: HDC, font: *mut c_void, s: &str) -> i32 {
     unsafe {
-        let old = SelectObject(hdc, font);
         let w: Vec<u16> = s.encode_utf16().collect();
         if w.is_empty() {
-            SelectObject(hdc, old);
             return 0;
         }
+        let Ok(_font) = gdi::SelectedFont::new(hdc, font as HGDIOBJ) else {
+            return 0;
+        };
         let mut r = RECT {
             left: 0,
             top: 0,
@@ -353,7 +430,6 @@ fn text_width(hdc: HDC, font: *mut c_void, s: &str) -> i32 {
             &mut r,
             DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
         );
-        SelectObject(hdc, old);
         r.right - r.left
     }
 }
@@ -574,6 +650,7 @@ fn do_export(only_selected: bool) {
     }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(idxs.len());
+    let mut encode_failed = 0usize;
     for &i in &idxs {
         let (rgba, w, h) = {
             let app = app().lock().unwrap();
@@ -582,12 +659,24 @@ fn do_export(only_selected: bool) {
         };
         match fmt.encode(&rgba, w, h) {
             Ok(data) => entries.push((render::frame_name(i as u32, fmt.ext()), data)),
-            Err(_) => continue,
+            Err(_) => {
+                // 记录失败数：部分帧编码失败时也要如实告知用户，
+                // 否则会出现「说导出了 N 张，实际少了 M 张」的对不上。
+                encode_failed += 1;
+                continue;
+            }
         }
     }
     if entries.is_empty() {
         let mut app = app().lock().unwrap();
-        app.say("导出失败：未能编码任何帧", false);
+        app.say(
+            if encode_failed > 0 {
+                format!("导出失败：{encode_failed} 帧均无法编码")
+            } else {
+                "导出失败：未能编码任何帧".to_string()
+            },
+            false,
+        );
         return;
     }
 
@@ -614,7 +703,16 @@ fn do_export(only_selected: bool) {
 
     let mut app = app().lock().unwrap();
     match result {
-        Ok(()) => app.say(format!("已成功下载 {} 张图", count), true),
+        Ok(()) => {
+            if encode_failed > 0 {
+                app.say(
+                    format!("已下载 {} 张图（{} 帧编码失败已跳过）", count, encode_failed),
+                    false,
+                );
+            } else {
+                app.say(format!("已成功下载 {} 张图", count), true);
+            }
+        }
         Err(e) => app.say(format!("写入失败：{}", e), false),
     }
 }
@@ -806,13 +904,17 @@ unsafe fn paint(hwnd: HWND) {
     let cw = rc.right;
     let ch = rc.bottom;
 
-    let mdc = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, cw, ch);
-    let old_bmp = SelectObject(mdc, bmp);
+    // 双缓冲：内存 DC + 位图。位图选入/还原/删除全部由 RAII 守卫负责，
+    // 避免 v1.0 那种「位图未还原就 DeleteObject」导致 DC 残留野指针。
+    let Ok((mdc, _bmp_guard)) = gdi::SelectedBitmap::new(hdc, cw, ch) else {
+        EndPaint(hwnd, &ps);
+        return;
+    };
 
-    let page = CreateSolidBrush(C_PAGE);
-    FillRect(mdc, &rc, page);
-    DeleteObject(page);
+    // 铺页面底色：FillRect 直接接受画刷句柄，不需要选入 DC
+    if let Ok(page) = gdi::SolidBrush::new(C_PAGE) {
+        FillRect(mdc, &rc, page.as_raw() as HBRUSH);
+    }
 
     {
         let mut app = app().lock().unwrap();
@@ -1064,16 +1166,16 @@ unsafe fn paint(hwnd: HWND) {
                 right: card.right - 8,
                 bottom: card.bottom - 41,
             };
-            let pen = CreatePen(PS_SOLID, 1, C_LINE);
-            let nb = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
-            // 先换刷再换笔，按相反顺序还原（见 round_stroke 的说明）
-            let ob = SelectObject(mdc, nb);
-            let op = SelectObject(mdc, pen);
-            MoveToEx(mdc, line.left, line.top, std::ptr::null_mut());
-            LineTo(mdc, line.right, line.top);
-            SelectObject(mdc, op);
-            SelectObject(mdc, ob);
-            DeleteObject(pen);
+            // 分隔线：画笔 + NULL_BRUSH（库存对象），都走 RAII 逆序还原
+            if let Ok(pen) = gdi::GdiPen::new(PS_SOLID, 1, C_LINE) {
+                let nb = gdi::null_brush();
+                if let Ok(_brush) = gdi::Selected::new_borrowed(mdc, nb) {
+                    if let Ok(_pen) = pen.select(mdc) {
+                        MoveToEx(mdc, line.left, line.top, std::ptr::null_mut());
+                        LineTo(mdc, line.right, line.top);
+                    }
+                }
+            }
 
             let mut fr = *card;
             fr.top = card.bottom - 38;
@@ -1192,8 +1294,9 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
-    SelectObject(mdc, old_bmp);
-    DeleteObject(bmp);
+    // 收尾顺序很重要：先让位图守卫析构（还原位图 -> 删除位图），
+    // 再删内存 DC。若先 DeleteDC，DC 里的位图句柄就悬空了。
+    drop(_bmp_guard);
     DeleteDC(mdc);
     EndPaint(hwnd, &ps);
 }
@@ -1209,14 +1312,17 @@ unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
         right: cx + half_w,
         bottom: cy + half_h,
     };
-    let pen = CreatePen(PS_SOLID, 3, color);
-    let ob = SelectObject(hdc, pen);
-    let nb = GetStockObject(NULL_BRUSH as i32) as HBRUSH;
-    let obr = SelectObject(hdc, nb);
+    let Ok(pen) = gdi::GdiPen::new(PS_SOLID, 3, color) else {
+        return;
+    };
+    let nb = gdi::null_brush();
+    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, nb) else {
+        return;
+    };
+    let Ok(_pen) = pen.select(hdc) else {
+        return;
+    };
     RoundRect(hdc, frame.left, frame.top, frame.right, frame.bottom, 14, 14);
-    SelectObject(hdc, obr);
-    SelectObject(hdc, ob);
-    DeleteObject(pen);
 
     // 太阳
     let sx = frame.left + size / 4;
@@ -1235,8 +1341,12 @@ unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
     );
 
     // 山
-    let br = CreateSolidBrush(color);
-    let ob = SelectObject(hdc, br);
+    let Ok(brush) = gdi::SolidBrush::new(color) else {
+        return;
+    };
+    let Ok(_brush) = brush.select(hdc) else {
+        return;
+    };
     let up = frame.bottom - 6;
     let pts = [
         POINT {
@@ -1253,8 +1363,6 @@ unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
         },
     ];
     Polygon(hdc, pts.as_ptr(), pts.len() as i32);
-    SelectObject(hdc, ob);
-    DeleteObject(br);
 }
 
 /// 中性按钮：白底浅描边；主按钮：纯色实底。
@@ -1537,10 +1645,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_APP_LOAD_DONE | WM_APP_EXPORT_DONE => {
-            let mut app = app().lock().unwrap();
-            app.busy = false;
-            if app.bubble.is_some() {
-                SetTimer(hwnd, 2, 2200, None);
+            // 世代号比对：过期任务的迟到消息直接丢弃，
+            // 避免旧结果覆盖新任务的结果（详见 next_task_epoch 的说明）。
+            let epoch = wp as u64;
+            {
+                let mut app = app().lock().unwrap();
+                if epoch != app.task_epoch {
+                    // 过期消息：不复位 busy（busy 属于当前任务），直接忽略
+                    return 0;
+                }
+                app.busy = false;
+                if app.bubble.is_some() {
+                    SetTimer(hwnd, 2, 2200, None);
+                }
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
@@ -1575,9 +1692,17 @@ fn main() {
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
         };
-        RegisterClassW(&wc);
+        // 注册窗口类失败（例如类名已被占用）时给出可见提示，而不是静默继续。
+        if RegisterClassW(&wc) == 0 {
+            let err = GetLastError();
+            fatal_msg(
+                "窗口类注册失败",
+                &format!("GetLastError = {err}。请关闭同名残留进程后重试。"),
+            );
+            return;
+        }
 
-        let title = wide("WebP / APNG 动画帧分解工具 v1.0");
+        let title = wide(concat!("WebP / APNG 动画帧分解工具 v", env!("CARGO_PKG_VERSION")));
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -1593,10 +1718,26 @@ fn main() {
             std::ptr::null(),
         );
         if hwnd.is_null() {
+            // v1.0 在这里直接 return，用户只看到「双击后什么都没发生」。
+            // 现在给出明确提示（含 GetLastError），并同时做环境诊断。
+            let err = GetLastError();
+            let mut detail = format!("GetLastError = {err}。");
+            if let Some(note) = injection_note() {
+                detail.push_str(&note);
+            }
+            fatal_msg("无法创建主窗口", &detail);
             return;
         }
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+
+        // 环境诊断：检测到已注入的覆盖层 DLL 时，在界面上给出可读提示。
+        // 这只做只读观测，不卸载、不修改、不屏蔽任何系统文件。
+        if let Some(note) = injection_note() {
+            if let Ok(mut app) = app().lock() {
+                app.say(note, false);
+            }
+        }
 
         // 支持把文件拖到 exe 图标上（或命令行传路径）直接打开
         let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();

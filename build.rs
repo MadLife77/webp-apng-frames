@@ -1,13 +1,22 @@
-// 编译 Windows 资源：应用图标 + v1.0 版本信息
+// 编译 Windows 资源：应用图标 + 版本信息。
+//
+// 版本号**从 Cargo.toml 读取**，保证 exe 里的版本资源与 crate 版本永远一致，
+// 不会出现「Cargo.toml 说 1.1.0、exe 属性里还是 1.0」这种漂移。
 fn main() {
     println!("cargo:rerun-if-changed=resources/app.ico");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 
     #[cfg(target_os = "windows")]
     {
+        let version = crate_version();
+        let (major, minor, patch) = version_tuple(&version);
+        // FILEVERSION / PRODUCTVERSION 是 4 个 16 位字段：major.minor.patch.build
+        let quad = ((major as u64) << 16) | ((minor as u64) << 8) | (patch as u64);
+
         let mut res = winres::WindowsResource::new();
         res.set_icon("resources/app.ico");
-        res.set_version_info(winres::VersionInfo::FILEVERSION, 0x0001_0000);
-        res.set_version_info(winres::VersionInfo::PRODUCTVERSION, 0x0001_0000);
+        res.set_version_info(winres::VersionInfo::FILEVERSION, quad);
+        res.set_version_info(winres::VersionInfo::PRODUCTVERSION, quad);
         res.set_version_info(winres::VersionInfo::FILEOS, 0x0004_0004); // VOS_NT_WINDOWS32
         res.set_version_info(winres::VersionInfo::FILETYPE, 0x0001_0000); // VFT_APP
         res.set_version_info(winres::VersionInfo::FILESUBTYPE, 0x0000_0000); // VFT2_UNKNOWN
@@ -17,10 +26,42 @@ fn main() {
         res.set("ProductName", "WebP / APNG 动画帧分解工具");
         res.set("InternalName", "wapng-gui");
         res.set("OriginalFilename", "wapng-gui.exe");
-        res.set("ProductVersion", "v1.0");
-        res.set("FileVersion", "v1.0");
+        let vtext = format!("v{version}");
+        res.set("ProductVersion", &vtext);
+        res.set("FileVersion", &vtext);
         if let Err(e) = res.compile() {
             eprintln!("warning: 无法编译 Windows 资源: {e}");
         }
     }
+}
+
+/// 从 Cargo.toml 读 `version = "x.y.z"`。
+fn crate_version() -> String {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
+    let path = std::path::Path::new(&manifest).join("Cargo.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let v = rest.trim().trim_matches('"').to_string();
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+    }
+    "0.0.0".to_string()
+}
+
+/// "1.2.3" -> (1, 2, 3)；非法部分按 0 处理。
+fn version_tuple(v: &str) -> (u32, u32, u32) {
+    let mut it = v.split('.');
+    let g = |s: Option<&str>| {
+        s.and_then(|x| x.split(['-', '+']).next())
+            .and_then(|x| x.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    (g(it.next()), g(it.next()), g(it.next()))
 }

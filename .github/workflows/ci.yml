@@ -18,6 +18,8 @@ jobs:
         run: cargo build --release --offline
       - name: Test
         run: cargo test --offline
+      - name: Smoke test (GUI stability, 30 rounds)
+        run: pwsh -File tests/smoke.ps1
 
   release:
     needs: test
@@ -27,21 +29,50 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Build
-        run: cargo build --release --offline
-      - name: Package
+
+      # 只构建一次；release.ps1 负责「构建 -> 新鲜度闸门 -> 打包 -> 算哈希」。
+      # 打包脚本内部会再跑一次 cargo build --release --offline（幂等，命中缓存）。
+      - name: Build + package (single source of truth)
         shell: pwsh
         run: |
-          $ver = "v${{ github.ref_name }}"
-          $stage = "wapng-split-$ver"
-          New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item target/release/wapng-gui.exe "$stage/wapng-gui.exe"
-          Copy-Item target/release/wapng-split.exe "$stage/wapng-split.exe" -ErrorAction SilentlyContinue
-          Copy-Item README.md, LICENSE "$stage/"
-          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+          $ErrorActionPreference = 'Stop'
+          ./release.ps1
+
+      # 冒烟测试跑在**打包出来的那个 exe** 上，而不是 target/release 里的原件，
+      # 确保「被交付的那个二进制」本身是稳定的。
+      - name: Smoke test the packaged binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./tests/smoke.ps1 -ExePath "dist/wapng-split-${{ github.ref_name }}/wapng-gui.exe"
+
+      # 校验：dist 目录里的 exe 与 zip 内的 exe 必须是同一份文件。
+      - name: Verify dist dir and zip come from the same build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "dist/wapng-split-${{ github.ref_name }}"
+          $zip  = "dist/wapng-split-${{ github.ref_name }}.zip"
+          if (-not (Test-Path "$stage/wapng-gui.exe")) { throw "缺少 $stage/wapng-gui.exe" }
+          if (-not (Test-Path $zip)) { throw "缺少 $zip" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $a = (Get-FileHash "$stage/wapng-gui.exe" -Algorithm SHA256).Hash
+          $z = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try {
+            $entry = $z.Entries | Where-Object { $_.FullName -like '*wapng-gui.exe' } | Select-Object -First 1
+            if (-not $entry) { throw "ZIP 里没有 wapng-gui.exe" }
+            $tmp = [System.IO.Path]::GetTempFileName()
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
+            $b = (Get-FileHash $tmp -Algorithm SHA256).Hash
+            Remove-Item $tmp -Force
+          } finally { $z.Dispose() }
+          if ($a -ne $b) { throw "dist 目录与 ZIP 里的 wapng-gui.exe 不是同一份构建（$a vs $b）" }
+          Write-Host "OK  dist 与 ZIP 同源：$a"
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            wapng-split-*.zip
+            dist/wapng-split-*.zip
+            dist/wapng-split-*.manifest.json
           generate_release_notes: true
