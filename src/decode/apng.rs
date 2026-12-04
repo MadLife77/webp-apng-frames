@@ -2,13 +2,22 @@
 //!
 //! `png` crate 的 `next_frame` 只解出「原始子帧」，blend/dispose 由调用方负责，
 //! 所以这里自己维护画布与处置状态。
+//!
+//! 两个关键点：
+//!
+//! 1. **颜色类型**：设置 `Transformations::ALPHA` 后，输出可能是 Rgba（4 字节）
+//!    或 GrayscaleAlpha（2 字节），但**也可能是 Rgb / Grayscale** —— 当原图是
+//!    无 alpha 的 RGB 时，png crate 的 ALPHA 变换并不给它加 alpha 通道。
+//!    之前的代码只处理了 4/2 两种，遇到 RGB（3 字节）会**按 4 字节解读**，
+//!    导致像素错位、画面全错。这里按实际 `samples()` 展开成 RGBA。
+//! 2. **失败要报错**：解码出错时不能静默少一帧，必须把错误往上抛。
 
 use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use png::{ColorType, Decoder, DisposeOp, Transformations};
+use png::{Decoder, DisposeOp, Transformations};
 
 use super::{
     blit, canvas_len, clear_rect, AnimInfo, Blend, DecodeResult, Dispose, FrameMeta, FrameSource,
@@ -38,8 +47,8 @@ impl ApngSource {
     pub fn open(path: &Path) -> DecodeResult<Self> {
         let file_size = std::fs::metadata(path)?.len();
         let mut decoder = Decoder::new(BufReader::new(File::open(path)?));
-        // ALPHA 隐含 EXPAND：调色板/低位深/灰度统一展开到 8bit 带 alpha；
-        // STRIP_16 把 16bit 降到 8bit。输出只可能是 Rgba 或 GrayscaleAlpha。
+        // ALPHA 隐含 EXPAND：调色板/低位深/灰度统一展开到 8bit；
+        // STRIP_16 把 16bit 降到 8bit。
         decoder.set_transformations(Transformations::ALPHA | Transformations::STRIP_16);
 
         let reader = decoder.read_info()?;
@@ -63,6 +72,9 @@ impl ApngSource {
             .unwrap_or(1);
 
         let (w, h) = raw.size();
+        if w == 0 || h == 0 {
+            return Err("该 PNG 的画布尺寸为 0，文件可能已损坏".into());
+        }
         let info = AnimInfo {
             format: Format::Apng,
             width: w,
@@ -87,13 +99,12 @@ impl ApngSource {
     }
 
     /// 把解出的子帧整理成 packed RGBA（宽高 = 子帧尺寸）。
+    ///
+    /// `samples()` 给出**每个像素**的字节数：Rgba=4、GrayscaleAlpha=2、
+    /// Rgb=3、Grayscale=1。四种都要正确展开成 RGBA。
     fn to_rgba(&self, out: &png::OutputInfo, interlaced: bool) -> Vec<u8> {
         let (sw, sh) = (out.width as usize, out.height as usize);
-        let bpp = match out.color_type {
-            ColorType::Rgba => 4,
-            ColorType::GrayscaleAlpha => 2,
-            _ => 4,
-        };
+        let bpp = out.color_type.samples();
         // 非交错：行按子帧宽度紧凑排列；交错：png crate 按整幅画布宽度展开
         let stride = if interlaced {
             self.info.width as usize * bpp
@@ -111,12 +122,31 @@ impl ApngSource {
             let dst = &mut rgba[y * sw * BPP..(y + 1) * sw * BPP];
             match bpp {
                 4 => dst.copy_from_slice(row),
-                _ => {
+                3 => {
+                    // RGB：不透明，alpha 补 255
+                    for (d, s) in dst.chunks_exact_mut(BPP).zip(row.chunks_exact(3)) {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                        d[3] = 255;
+                    }
+                }
+                2 => {
+                    // 灰度 + alpha
                     for (d, s) in dst.chunks_exact_mut(BPP).zip(row.chunks_exact(2)) {
                         d[0] = s[0];
                         d[1] = s[0];
                         d[2] = s[0];
                         d[3] = s[1];
+                    }
+                }
+                _ => {
+                    // 灰度：不透明
+                    for (d, s) in dst.chunks_exact_mut(BPP).zip(row.chunks_exact(1)) {
+                        d[0] = s[0];
+                        d[1] = s[0];
+                        d[2] = s[0];
+                        d[3] = 255;
                     }
                 }
             }
@@ -136,6 +166,7 @@ impl FrameSource for ApngSource {
         }
         let out = match self.reader.next_frame(&mut self.buf) {
             Ok(o) => o,
+            // 没有更多帧了 —— 这是正常结束，不是错误
             Err(png::DecodingError::Parameter(_)) => {
                 self.done = true;
                 return Ok(None);

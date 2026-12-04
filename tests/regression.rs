@@ -291,13 +291,3 @@ fn injection_scan_is_safe_and_reports_ok() {
     }
 }
 
-/// 崩溃报告写入位置必须在 exe 同目录下的 crash-logs，不触碰系统目录。
-#[cfg(windows)]
-#[test]
-fn crash_log_dir_is_relative_to_exe() {
-    let dir = wapng_split::diag::crash_log_dir();
-    assert!(dir.ends_with("crash-logs"));
-    let exe = std::env::current_exe().unwrap();
-    let parent = exe.parent().unwrap();
-    assert_eq!(dir.parent().unwrap(), parent, "崩溃日志目录必须在 exe 同级");
-}

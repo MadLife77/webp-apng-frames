@@ -1,6 +1,6 @@
 //! 第二层：解码合成。
 //!
-//! 对外只暴露一个 [`FrameSource`]：两条格式路径各自实现它，上层用同一个循环
+//! 对外只暴露一个 `FrameSource`：两条格式路径各自实现它，上层用同一个循环
 //! 消费帧。帧一律以「合成后的完整画布 RGBA8」交付，同时携带该帧的时长、
 //! 偏移与混合/处置参数 —— 后者本轮不参与绘制（解码器已合成），
 //! 是给后续「原始子帧模式」留的接口。
@@ -206,7 +206,7 @@ mod tests {
         clear_rect(&mut canvas, 4, (1, 1, 2, 2));
         assert_eq!(canvas[(1 * 4 + 1) * BPP], 0);
         assert_eq!(canvas[(2 * 4 + 2) * BPP], 0);
-        assert_eq!(canvas[(1 * 4 + 0) * BPP], 255);
         assert_eq!(canvas[(0 * 4 + 1) * BPP], 255);
+        assert_eq!(canvas[(1 * 4 + 0) * BPP], 255);
     }
 }

@@ -1,7 +1,7 @@
 //! 命令行模式：验证「识别 → 解码合成 → 导出」整条链路。
 //!
 //! 用法：
-//!   wapng-split <输入文件> [输出目录]
+//!   wapng-split --cli <输入文件> [输出目录]
 //!
 //! 输出目录缺省为 `<输入文件名>_frames`。
 
@@ -18,7 +18,7 @@ use crate::{run as run_job, Job, Progress};
 #[cfg(windows)]
 pub fn attach_parent_console() {
     use windows_sys::Win32::System::Console::{
-        AttachConsole, AllocConsole, ATTACH_PARENT_PROCESS,
+        AllocConsole, AttachConsole, ATTACH_PARENT_PROCESS,
     };
     unsafe {
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
@@ -58,7 +58,7 @@ impl CliOutcome {
 pub fn run(args: &[String]) -> CliOutcome {
     let mut it = args.iter();
     let Some(input) = it.next() else {
-        eprintln!("用法: wapng-split <输入.webp|输入.png> [输出目录]");
+        eprintln!("用法: wapng-split --cli <输入.webp|输入.png> [输出目录]");
         return CliOutcome::Usage;
     };
 
@@ -73,8 +73,11 @@ pub fn run(args: &[String]) -> CliOutcome {
         out_dir,
     };
 
-    match run_job(&job, print_progress) {
-        Ok(s) => {
+    // 解码器内部 panic（畸形文件触发第三方库的 assert）必须变成
+    // 一条可读的错误，而不是让进程带 101 退出码静默消失。
+    let outcome = crate::catch_panic("处理文件", || run_job(&job, print_progress));
+    match outcome {
+        Ok(Ok(s)) => {
             println!(
                 "\n完成：{} · {}x{} · {} 帧 · 循环 {} · {:.1} KB",
                 s.info.format.label(),
@@ -86,6 +89,10 @@ pub fn run(args: &[String]) -> CliOutcome {
             );
             println!("已写出 {} 个 PNG → {}", s.written, s.out_dir.display());
             CliOutcome::Ok
+        }
+        Ok(Err(e)) => {
+            eprintln!("失败: {e}");
+            CliOutcome::Failed
         }
         Err(e) => {
             eprintln!("失败: {e}");

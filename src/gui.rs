@@ -20,8 +20,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_V,
+};
+use windows_sys::Win32::UI::Shell::DragAcceptFiles;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::decode;
@@ -127,6 +129,8 @@ struct App {
     duration_ms: u64,
     out_dir: PathBuf,
     bubble: Option<(String, bool, Instant)>,
+    /// 最近一次导入中失败的文件及其具体原因
+    load_errors: Vec<String>,
     combo_open: bool,
     hover_zone: bool,
     /// 鼠标正拖着文件悬停在窗口上（用于高亮上传区）
@@ -168,6 +172,7 @@ impl App {
             duration_ms: 0,
             out_dir,
             bubble: None,
+            load_errors: Vec::new(),
             combo_open: false,
             hover_zone: false,
             drag_over: false,
@@ -199,6 +204,7 @@ impl App {
         self.drag_scroll = false;
         self.hover_thumb = false;
         self.bubble = None;
+        self.load_errors.clear();
     }
 
     fn selected(&self) -> Vec<usize> {
@@ -233,14 +239,6 @@ fn app() -> &'static Mutex<App> {
 /// 后台任务完成后回贴给 UI 线程的自定义消息
 const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
 const WM_APP_EXPORT_DONE: u32 = WM_APP + 2;
-
-/// 拖拽进入 / 离开窗口。
-///
-/// windows-sys 0.61 没有导出这两个常量（只有 `WM_DROPFILES`），
-/// 这里按 winuser.h 的官方取值补上：
-/// `WM_DRAGENTER = 0x0213`、`WM_DRAGLEAVE = 0x0214`。
-const WM_DRAGENTER: u32 = 0x0213;
-const WM_DRAGLEAVE: u32 = 0x0214;
 
 /// 后台任务的「世代号」。
 ///
@@ -535,6 +533,8 @@ struct LoadOutcome {
     canvas_h: u32,
     message: String,
     ok: bool,
+    /// 每个失败文件的具体原因（文件名 + 原因），用于在界面上如实告知
+    errors: Vec<String>,
 }
 
 fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
@@ -545,7 +545,7 @@ fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
     let mut canvas_w = 0u32;
     let mut canvas_h = 0u32;
     let mut accepted = 0usize;
-    let mut skipped = 0usize;
+    let mut errors: Vec<String> = Vec::new();
     let mut taken = 0usize;
 
     for p in paths {
@@ -553,17 +553,21 @@ fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
             break;
         }
         taken += 1;
+
+        // 识别失败：记录**具体原因**，不再静默跳过
         let fmt = match format::sniff(p) {
             Ok(f) => f,
-            Err(_) => {
-                skipped += 1;
+            Err(e) => {
+                errors.push(e.to_string());
                 continue;
             }
         };
+
+        // 打开失败（文件损坏 / 格式伪装）：同样记录原因
         let mut src = match decode::open(p, fmt) {
             Ok(s) => s,
-            Err(_) => {
-                skipped += 1;
+            Err(e) => {
+                errors.push(format!("{}：无法解码（{}）", file_name(p), e));
                 continue;
             }
         };
@@ -573,9 +577,11 @@ fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
             canvas_h = info.height;
         }
         let mut canvas: Vec<u8> = Vec::new();
+        let mut frame_err: Option<String> = None;
         loop {
-            match src.next_frame(&mut canvas) {
-                Ok(Some(meta)) => {
+            // 解码每一帧：出错要**报错**，不能默默少一帧
+            match crate::catch_panic("解码帧", || src.next_frame(&mut canvas)) {
+                Ok(Ok(Some(meta))) => {
                     let no = frames.len() as u32 + 1;
                     let (tw, th, thumb) = make_thumb(&canvas, info.width, info.height);
                     frames.push(Frame {
@@ -591,8 +597,22 @@ fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
                     });
                     duration_ms += meta.delay_ms as u64;
                 }
-                Ok(None) => break,
-                Err(_) => break,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    frame_err = Some(format!("{}：第 {} 帧解码失败（{}）", file_name(p), frames.len() + 1, e));
+                    break;
+                }
+                Err(e) => {
+                    frame_err = Some(format!("{}：{}", file_name(p), e));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = frame_err {
+            errors.push(e);
+            // 这一份文件已经解出了一些帧：仍然计入，但如实告知出错
+            if frames.is_empty() {
+                continue;
             }
         }
         file_bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -601,14 +621,23 @@ fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
     }
     let truncated = paths.len() > 100;
     let total = frames.len();
-    let message = if accepted == 0 {
+    let message = if accepted == 0 && !errors.is_empty() {
+        // 全部失败：把**第一个**具体原因直接说出来，而不是「不支持的格式」
+        let first = errors
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("未知原因");
+        format!("未能导入任何文件：{first}")
+    } else if accepted == 0 {
         "不支持的格式：仅接受 WebP / APNG 文件".to_string()
     } else if truncated {
         format!("已达单次上限 100 个文件，超出部分已截断；当前共 {} 帧", total)
-    } else if skipped > 0 {
+    } else if !errors.is_empty() {
         format!(
-            "已接收 {} 个文件，共 {} 帧（{} 个文件被跳过）",
-            file_count, total, skipped
+            "已接收 {} 个文件，共 {} 帧（{} 个文件失败）",
+            file_count,
+            total,
+            errors.len()
         )
     } else {
         format!("已接收 {} 个文件，共 {} 帧", file_count, total)
@@ -622,7 +651,15 @@ fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
         canvas_h,
         message,
         ok: accepted > 0,
+        errors,
     }
+}
+
+/// 取文件名（不含目录），用于错误提示。
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.display().to_string())
 }
 
 // 短临界区：把后台解码产物合并进全局状态
@@ -637,6 +674,10 @@ fn merge_load(outcome: LoadOutcome) {
     app.file_count += outcome.file_count;
     app.duration_ms += outcome.duration_ms;
     app.say(outcome.message, outcome.ok);
+    // 失败文件的具体原因也存下来，供界面如实展示
+    if !outcome.errors.is_empty() {
+        app.load_errors = outcome.errors;
+    }
 }
 
 // ---------------------------------------------------------------- 导出
@@ -779,50 +820,29 @@ unsafe fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
 
 // ---------------------------------------------------------------- 拖拽上传
 
-/// 从 HDROP 里取出被拖进来的所有文件路径。
-///
-/// `DragQueryFileW` 的 iFile 索引从 0 开始，返回 0xFFFFFFFF 表示到头。
-unsafe fn dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut index = 0u32;
-    loop {
-        let len = DragQueryFileW(hdrop, index, std::ptr::null_mut(), 0);
-        if len == 0 || len == u32::MAX {
-            break;
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let got = DragQueryFileW(hdrop, index, buf.as_mut_ptr(), buf.len() as u32);
-        if got == 0 || got == u32::MAX {
-            index += 1;
-            continue;
-        }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        if end > 0 {
-            out.push(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
-        }
-        index += 1;
-    }
-    out
-}
-
 /// 处理 WM_DROPFILES：取出文件并交给后台解码。
 ///
 /// 拖拽是本程序对外的主要上传入口之一，必须真的能用：
 /// 之前完全没有调用 `DragAcceptFiles`，窗口根本不接受拖放，
 /// 鼠标指针会显示禁止标识。
-unsafe fn on_drop_files(hwnd: HWND, hdrop: HDROP) {
-    let files = dropped_files(hdrop);
-    // HDROP 必须被释放，否则每次拖放都会泄漏一个 shell 对象
-    DragFinish(hdrop);
-
+/// 收到一批文件（来自拖放 / 文件对话框 / 命令行参数）后统一处理。
+///
+/// 三条入口共用这一段，保证「拖进来能识别、拖进来不闪退、失败有提示」。
+unsafe fn on_files_received(hwnd: HWND, files: Vec<PathBuf>) {
+    // 拖放结束：高亮关掉
     {
-        let app = app().lock().unwrap();
+        let mut app = app().lock().unwrap();
+        app.drag_over = false;
         if app.busy {
             return;
         }
     }
 
     if files.is_empty() {
+        // 拖进来一个目录或非文件：明确告知，而不是毫无反应
+        let mut app = app().lock().unwrap();
+        app.say("拖入的内容里没有可用的文件（只接受文件，不接受文件夹）", false);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
         return;
     }
 
@@ -833,6 +853,60 @@ unsafe fn on_drop_files(hwnd: HWND, hdrop: HDROP) {
     }
     spawn_worker(hwnd, WM_APP_LOAD_DONE, move || merge_load(decode_paths(&files)));
     InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
+/// 处理 Ctrl+V：读取剪贴板里的图片并当作一帧导入。
+unsafe fn on_paste(hwnd: HWND) {
+    {
+        let app = app().lock().unwrap();
+        if app.busy {
+            return;
+        }
+    }
+
+    let img = match crate::clipboard::read_clipboard_image(hwnd) {
+        Ok(i) => i,
+        Err(e) => {
+            let mut app = app().lock().unwrap();
+            app.say(e.message(), false);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            return;
+        }
+    };
+
+    {
+        let mut app = app().lock().unwrap();
+        app.busy = true;
+        app.say("正在处理粘贴的图片…", true);
+    }
+    spawn_worker(hwnd, WM_APP_LOAD_DONE, move || merge_load(paste_frames(img)));
+}
+
+/// 把剪贴板图片转成一次导入的结果（一张图 = 一帧）。
+fn paste_frames(img: crate::clipboard::ClipImage) -> LoadOutcome {
+    let (tw, th, thumb) = make_thumb(&img.rgba, img.width, img.height);
+    let frames = vec![Frame {
+        no: 1,
+        delay_ms: 0,
+        w: img.width,
+        h: img.height,
+        rgba: img.rgba,
+        thumb,
+        tw,
+        th,
+        sel: false,
+    }];
+    LoadOutcome {
+        frames,
+        file_bytes: 0,
+        file_count: 1,
+        duration_ms: 0,
+        canvas_w: img.width,
+        canvas_h: img.height,
+        message: format!("已粘贴 1 张图片（{}×{}）", img.width, img.height),
+        ok: true,
+        errors: Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------- 绘制
@@ -1588,12 +1662,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             // 文件对话框必须在 UI 线程弹出，解码再交给后台线程
             let files = pick_files(hwnd);
             if !files.is_empty() {
-                {
-                    let mut app = app().lock().unwrap();
-                    app.busy = true;
-                    app.say("正在解码，请稍候…", true);
-                }
-                spawn_worker(hwnd, WM_APP_LOAD_DONE, move || merge_load(decode_paths(&files)));
+                on_files_received(hwnd, files);
             }
         }
         Action::Download => {
@@ -1711,35 +1780,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
-        // ---- 拖拽上传
-        WM_DROPFILES => {
-            on_drop_files(hwnd, lp as HDROP);
+        // ---- 拖放（OLE IDropTarget 回调过来的消息）
+        crate::droptarget::WM_APP_DROP => {
+            // 外壳已经把文件放进待办列表，这里取出并解码
+            if let Some(files) = crate::droptarget::take_pending_drop() {
+                on_files_received(hwnd, files);
+            }
             0
         }
-        WM_DRAGENTER => {
-            // 只接受「至少拖了一个文件」的情况，拖目录进来不算
-            // DragQueryFileW 返回 u32：非 0 表示有文件，0xFFFFFFFF 表示查询失败
-            let count = DragQueryFileW(lp as HDROP, 0xFFFFFFFF, std::ptr::null_mut(), 0);
-            let has_files = count != 0 && count != u32::MAX;
-            if has_files {
-                let mut app = app().lock().unwrap();
-                if !app.drag_over {
-                    app.drag_over = true;
-                }
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-            // 返回非 0 表示允许放下
-            if has_files { 1 } else { 0 }
-        }
-        WM_DRAGLEAVE => {
+        crate::droptarget::WM_APP_DRAG_LEAVE => {
             {
                 let mut app = app().lock().unwrap();
-                if app.drag_over {
-                    app.drag_over = false;
-                }
+                app.drag_over = false;
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
+        }
+        crate::droptarget::WM_APP_DRAG_OVER => {
+            // 鼠标正拖着文件悬停在窗口上：高亮上传区
+            {
+                let mut app = app().lock().unwrap();
+                app.drag_over = true;
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_KEYDOWN => {
+            // Ctrl+V 粘贴剪贴板里的图片
+            if wp as u16 == VK_V
+                && GetKeyState(VK_CONTROL as i32) < 0
+            {
+                on_paste(hwnd);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
         }
         WM_TIMER => {
             if wp == 2 {
@@ -1844,9 +1919,21 @@ pub fn run_with_files(files: Vec<PathBuf>) {
             fatal_msg("无法创建主窗口", &detail);
             return;
         }
-        // 允许把文件拖到窗口上（必须显式开启，否则拖放被系统拒绝，
-        // 鼠标指针会显示禁止标识）
+        // 注册 OLE 拖放目标。
+        //
+        // 只调 DragAcceptFiles 是不够的：那是**旧式**拖放路径的开关，
+        // 而 Windows 外壳（资源管理器 / 浏览器）拖文件进来走的是 OLE 协议，
+        // 它会去找窗口注册的 IDropTarget。找不到就显示**禁止**光标。
+        //
+        // 这里同时保留 DragAcceptFiles：它覆盖「从本进程内/旧式路径拖入」
+        // 以及拖到 exe 图标上的场景，两者互不冲突。
         DragAcceptFiles(hwnd, 1);
+        if !crate::droptarget::register_drop_target(hwnd, crate::droptarget::on_files_dropped) {
+            // 注册失败不该让程序起不来，但要让人知道拖放可能不工作
+            if let Ok(mut app) = app().lock() {
+                app.say("拖放功能注册失败（本机可能禁用了 OLE 拖放），请改用点击选择文件", false);
+            }
+        }
 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -1862,12 +1949,7 @@ pub fn run_with_files(files: Vec<PathBuf>) {
         // 支持把文件拖到 exe 图标上（或命令行传路径）直接打开
         let args: Vec<PathBuf> = files;
         if !args.is_empty() {
-            {
-                let mut app = app().lock().unwrap();
-                app.busy = true;
-                app.say("正在解码，请稍候…", true);
-            }
-            spawn_worker(hwnd, WM_APP_LOAD_DONE, move || merge_load(decode_paths(&args)));
+            on_files_received(hwnd, args);
         }
 
         let mut msg: MSG = std::mem::zeroed();

@@ -1,8 +1,17 @@
 //! WebP 路径。
 //!
-//! `image-webp` 的 `read_frame` 已经在内部把 ANMF 合成到画布，但它只回传时长，
-//! 不暴露偏移与 blend/dispose。为了给后续「原始子帧模式」留完整参数，
-//! 这里额外做一遍轻量 RIFF 扫描，只读 ANMF 头，不重复解码像素。
+//! `image-webp` 的 `read_frame` 内部是 `assert!(self.is_animated())` ——
+//! 对**静态** WebP 调用它会直接 panic（进程退出码 101）。
+//! 本文件因此分成两条路：
+//!
+//! - **动态**（VP8X 带动画标志 + ANMF 帧）：用 `read_frame` 逐帧读取，
+//!   它内部已把子帧合成到画布上；
+//! - **静态**（VP8 / VP8L）：用 `read_image` 读一张图，按**单帧**处理。
+//!
+//! 两条路都在调用前用 `is_animated()` 判定，从根上避开那个 assert。
+//!
+//! 此外这里做**轻量 RIFF 扫描**，只读 ANMF 头，不重复解码像素，
+//! 用来取每帧的偏移 / 时长 / blend / dispose。
 
 use std::error::Error;
 use std::fs::File;
@@ -23,6 +32,8 @@ pub struct WebPSource {
     has_alpha: bool,
     buf: Vec<u8>,
     index: u32,
+    /// 静态 WebP 只有一帧
+    single: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,9 +59,22 @@ impl WebPSource {
             LoopCount::Forever => 0,
             LoopCount::Times(n) => n.get() as u32,
         };
-        let frame_count = decoder.num_frames();
+
+        // is_animated() 决定走哪条路：
+        // 动态 -> read_frame 逐帧；静态 -> read_image 读一张。
+        // 之前这里用 num_frames()==0 来判断，而 num_frames 只在遇到 ANMF 时才自增，
+        // 于是**静态** WebP 被判成「不是动画」而直接报错（用户表现为「认不出」）。
+        let animated = decoder.is_animated();
+        let frame_count = if animated {
+            decoder.num_frames()
+        } else {
+            1
+        };
         if frame_count == 0 {
-            return Err("该 WebP 不是动画（无 ANMF 帧）".into());
+            return Err("该 WebP 的动画帧数为 0，文件可能已损坏".into());
+        }
+        if width == 0 || height == 0 {
+            return Err("该 WebP 的画布尺寸为 0，文件可能已损坏".into());
         }
         let buf_len = decoder.output_buffer_size().ok_or("画布过大")?;
 
@@ -71,6 +95,7 @@ impl WebPSource {
             has_alpha,
             buf: vec![0u8; buf_len],
             index: 0,
+            single: !animated,
         })
     }
 }
@@ -84,10 +109,18 @@ impl FrameSource for WebPSource {
         if self.index >= self.info.frame_count {
             return Ok(None);
         }
-        let duration = match self.decoder.read_frame(&mut self.buf) {
-            Ok(d) => d,
-            Err(image_webp::DecodingError::NoMoreFrames) => return Ok(None),
-            Err(e) => return Err(Box::new(e) as Box<dyn Error>),
+
+        // 静态图：用 read_image 读一次；动画：用 read_frame 逐帧。
+        // 两者互斥，绝不会对静态图调用 read_frame（那会触发 assert 而 panic）。
+        let duration = if self.single {
+            self.decoder.read_image(&mut self.buf)?;
+            0
+        } else {
+            match self.decoder.read_frame(&mut self.buf) {
+                Ok(d) => d,
+                Err(image_webp::DecodingError::NoMoreFrames) => return Ok(None),
+                Err(e) => return Err(Box::new(e) as Box<dyn Error>),
+            }
         };
 
         // 无 alpha 时 read_frame 输出 RGB8，统一补成 RGBA

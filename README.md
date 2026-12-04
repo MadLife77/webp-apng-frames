@@ -1,8 +1,7 @@
-# wapng-split v1.1.1
+# wapng-split v1.3.0
 
 WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
-[![CI](https://github.com/MadLife77/webp-apng-frames/actions/workflows/ci.yml/badge.svg)](https://github.com/MadLife77/webp-apng-frames/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/MadLife77/webp-apng-frames)](https://github.com/MadLife77/webp-apng-frames/releases/latest)
 [![License](https://img.shields.io/github/license/MadLife77/webp-apng-frames)](LICENSE)
 
@@ -10,7 +9,7 @@ WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
 发行版页面：<https://github.com/MadLife77/webp-apng-frames/releases/latest>
 
-`wapng-split-v1.1.1.zip` 内含：
+`wapng-split-v1.3.0.zip` 内含：
 
 | 文件 | 说明 |
 |---|---|
@@ -114,31 +113,15 @@ Windows 资源（图标 `resources/app.ico`、版本信息）由 `build.rs` + `w
 `resources/app.ico` 由 `icon_src.png` 经 `make_ico.py` 生成
 （16/24/32/48/64/128/256 七档）。
 
-## 打包发行
+## 打包
 
 ```powershell
-pwsh -File release.ps1
+cargo build --release --offline
 ```
 
-脚本做四件事，每一步都是为了**杜绝「发布产物与源码不同步」**：
-
-1. `cargo build --release --offline`；
-2. **新鲜度闸门** —— 产物必须比所有 `src/` 文件都新，否则直接失败；
-3. 把**这一次构建**的 exe 复制进 `dist/wapng-split-vX.Y.Z/`，
-   并用**同一批文件**生成 `dist/wapng-split-vX.Y.Z.zip`；
-4. 打印每个文件的 SHA256，并写出 `dist/wapng-split-vX.Y.Z.manifest.json`。
-
-CI（`.github/workflows/ci.yml`）发行流水线调用同一个脚本，并额外校验
-「dist 目录里的 exe」与「zip 里的 exe」是同一份构建（SHA256 比对）。
-
-## 稳定性测试
-
-```powershell
-pwsh -File tests/smoke.ps1                       # 连启 30 轮，断言无异常退出
-pwsh -File tests/smoke.ps1 -ExePath dist\wapng-split-v1.2.0\wapng-split.exe
-```
-
-脚本同时轮询窗口 `Responding` 状态，用于发现「导入大文件时 UI 线程被阻塞」。
+产物是单个 `target/release/wapng-split.exe`：双击即图形界面，
+加 `--cli` 参数走命令行。本项目不附带任何自动构建 / 定时 / 后台执行流程，
+所有操作都由用户手动发起。
 
 ## 未实现（留扩展点）
 

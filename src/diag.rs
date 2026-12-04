@@ -28,8 +28,6 @@
 //!
 //! 结论：拦截注入的处置权在**注入方与用户**手里，不在应用手里。
 
-use std::path::PathBuf;
-
 /// 已知会向第三方进程注入覆盖层、并可能与之冲突的 DLL 特征。
 ///
 /// 匹配的是**文件名**（不含路径），大小写不敏感。
@@ -118,24 +116,3 @@ pub fn scan_injected_modules() -> InjectionScan {
     InjectionScan { suspects, ok: true }
 }
 
-/// 崩溃日志的落盘目录：`<exe 同目录>/crash-logs`。
-///
-/// 只在项目产物所在目录内写文件，不触碰工作区外的系统路径。
-pub fn crash_log_dir() -> PathBuf {
-    let exe = std::env::current_exe().ok();
-    let base = exe
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("crash-logs")
-}
-
-/// 在崩溃日志目录写入一份诊断文件，返回写入路径。
-pub fn write_crash_report(name: &str, body: &str) -> Option<PathBuf> {
-    let dir = crash_log_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
-    let path = dir.join(name);
-    std::fs::write(&path, body).ok()?;
-    Some(path)
-}

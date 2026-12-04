@@ -24,8 +24,8 @@ fn main() {
         res.set("CompanyName", "wapng-split");
         res.set("FileDescription", "WebP / APNG 动画帧分解工具");
         res.set("ProductName", "WebP / APNG 动画帧分解工具");
-        res.set("InternalName", "wapng-gui");
-        res.set("OriginalFilename", "wapng-gui.exe");
+        res.set("InternalName", "wapng-split");
+        res.set("OriginalFilename", "wapng-split.exe");
         let vtext = format!("v{version}");
         res.set("ProductVersion", &vtext);
         res.set("FileVersion", &vtext);
