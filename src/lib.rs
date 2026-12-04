@@ -7,6 +7,12 @@
 //!
 //! `run` 是三层之上的编排层，命令行与图形界面共用它。
 
+/// 用户可见的发行版版本号。
+///
+/// Cargo 的 semver 必须是三段式（1.1.0），但发行版对外只叫 v1.1。
+/// 所有界面文字、帮助输出与文档统一用这个常量，避免各写各的。
+pub const DISPLAY_VERSION: &str = "v1.1";
+
 pub mod cli;
 #[cfg(windows)]
 pub mod clipboard;

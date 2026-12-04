@@ -1893,7 +1893,10 @@ pub fn run_with_files(files: Vec<PathBuf>) {
             return;
         }
 
-        let title = wide(concat!("WebP / APNG 动画帧分解工具 v", env!("CARGO_PKG_VERSION")));
+        let title = wide(&format!(
+            "WebP / APNG 动画帧分解工具 {}",
+            crate::DISPLAY_VERSION
+        ));
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),

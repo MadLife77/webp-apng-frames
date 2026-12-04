@@ -34,7 +34,7 @@ fn main() -> ExitCode {
             }
             "--version" | "-V" => {
                 wapng_split::cli::attach_parent_console();
-                println!("wapng-split {}", env!("CARGO_PKG_VERSION"));
+                println!("wapng-split {}", wapng_split::DISPLAY_VERSION);
                 return ExitCode::SUCCESS;
             }
             _ => {}
@@ -71,7 +71,7 @@ fn main() -> ExitCode {
 }
 
 fn print_help() {
-    println!("wapng-split {} — WebP / APNG 动画帧分解工具", env!("CARGO_PKG_VERSION"));
+    println!("wapng-split {} — WebP / APNG 动画帧分解工具", wapng_split::DISPLAY_VERSION);
     println!();
     println!("用法：");
     println!("  wapng-split                          启动图形界面");

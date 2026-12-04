@@ -1,4 +1,4 @@
-# wapng-split v1.3.0
+# wapng-split v1.1
 
 WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
@@ -9,7 +9,7 @@ WebP / APNG 动画帧分解工具（Rust + Win32/GDI 原生 exe）。
 
 发行版页面：<https://github.com/MadLife77/webp-apng-frames/releases/latest>
 
-`wapng-split-v1.3.0.zip` 内含：
+`wapng-split-v1.1.zip` 内含：
 
 | 文件 | 说明 |
 |---|---|
