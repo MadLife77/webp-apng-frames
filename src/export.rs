@@ -40,10 +40,12 @@ pub fn write_png(
     std::fs::create_dir_all(dir)?;
     let path = frame_path(dir, index);
 
-    let file = BufWriter::new(File::create(&path)?);
+    let file = BufWriter::with_capacity(64 * 1024, File::create(&path)?);
     let mut enc = Encoder::new(file, width, height);
     enc.set_color(ColorType::Rgba);
     enc.set_depth(BitDepth::Eight);
+    // 导出帧以速度优先：fdeflate 比默认的 flate2 明显更快，仍是无损 PNG
+    enc.set_compression(png::Compression::Fast);
     let mut writer = enc.write_header()?;
     writer.write_image_data(rgba)?;
     writer.finish()?;

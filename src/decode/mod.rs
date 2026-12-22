@@ -126,6 +126,24 @@ pub(crate) fn blit(
     }
 }
 
+/// 精确除以 255（x <= 65535），与 `x / 255` 逐位一致，但不用整数除法。
+#[inline]
+fn div255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
+}
+
+/// 预计算 `floor(2^46 / (a * 255)) + 1`，把逐像素的 3 次整数除法换成乘法 + 移位。
+/// 对 `num <= 2^25`、`a in 1..=255`，结果与 `num / (a * 255)` 逐位一致。
+const DIV255_INV: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut a = 1;
+    while a < 256 {
+        t[a] = (1u64 << 46) / ((a as u64) * 255) + 1;
+        a += 1;
+    }
+    t
+};
+
 /// src-over，非预乘。
 fn over(dst: &mut [u8], src: &[u8]) {
     let sa = src[3] as u32;
@@ -137,13 +155,15 @@ fn over(dst: &mut [u8], src: &[u8]) {
         return;
     }
     let da = dst[3] as u32;
-    let a = sa + da * (255 - sa) / 255;
+    let a = sa + div255(da * (255 - sa));
     if a == 0 {
         dst.copy_from_slice(&[0, 0, 0, 0]);
         return;
     }
+    let inv = DIV255_INV[a as usize];
     for c in 0..3 {
-        let v = (src[c] as u32 * sa * 255 + dst[c] as u32 * da * (255 - sa)) / (a * 255);
+        let num = src[c] as u32 * sa * 255 + dst[c] as u32 * da * (255 - sa);
+        let v = ((num as u64 * inv) >> 46) as u32;
         dst[c] = v.min(255) as u8;
     }
     dst[3] = a as u8;
@@ -185,6 +205,54 @@ mod tests {
         over(&mut dst, &[255, 0, 0, 128]);
         assert_eq!(dst[3], 128);
         assert!(dst[0] > 200, "红色应基本保留, got {}", dst[0]);
+    }
+
+    /// 优化前的参考实现，用于逐字节核对优化后的 `over`。
+    fn over_ref(dst: &mut [u8], src: &[u8]) {
+        let sa = src[3] as u32;
+        if sa == 255 {
+            dst.copy_from_slice(src);
+            return;
+        }
+        if sa == 0 {
+            return;
+        }
+        let da = dst[3] as u32;
+        let a = sa + da * (255 - sa) / 255;
+        if a == 0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        for c in 0..3 {
+            let v = (src[c] as u32 * sa * 255 + dst[c] as u32 * da * (255 - sa)) / (a * 255);
+            dst[c] = v.min(255) as u8;
+        }
+        dst[3] = a as u8;
+    }
+
+    #[test]
+    fn over_matches_reference_exactly() {
+        let srcs: [[u8; 4]; 6] = [
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            [255, 0, 128, 1],
+            [0, 255, 77, 128],
+            [33, 200, 1, 254],
+            [128, 128, 128, 37],
+        ];
+        for sa in 0..=255u32 {
+            for da in 0..=255u32 {
+                for s in &srcs {
+                    let mut a = [10u8, 20, 30, da as u8];
+                    let mut b = a;
+                    let mut src = *s;
+                    src[3] = sa as u8;
+                    over(&mut a, &src);
+                    over_ref(&mut b, &src);
+                    assert_eq!(a, b, "sa={sa} da={da} src={src:?}");
+                }
+            }
+        }
     }
 
     #[test]

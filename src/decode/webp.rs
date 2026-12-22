@@ -50,9 +50,11 @@ struct AnmfHeader {
 impl WebPSource {
     pub fn open(path: &Path) -> DecodeResult<Self> {
         let file_size = std::fs::metadata(path)?.len();
-        let frames = scan_anmf(path)?;
+        let mut file = File::open(path)?;
+        let frames = scan_anmf(&mut file)?;
+        file.seek(std::io::SeekFrom::Start(0))?;
 
-        let decoder = WebPDecoder::new(BufReader::new(File::open(path)?))?;
+        let decoder = WebPDecoder::new(BufReader::new(file))?;
         let (width, height) = decoder.dimensions();
         let has_alpha = decoder.has_alpha();
         let loop_count = match decoder.loop_count() {
@@ -128,9 +130,13 @@ impl FrameSource for WebPSource {
         if self.has_alpha {
             canvas.extend_from_slice(&self.buf);
         } else {
-            canvas.reserve(self.buf.len() / 3 * BPP);
-            for px in self.buf.chunks_exact(3) {
-                canvas.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            let pixels = self.buf.len() / 3;
+            // 先整体填 255，再只写 RGB：省掉逐像素写 alpha
+            canvas.resize(pixels * BPP, 255);
+            for (d, s) in canvas.chunks_exact_mut(BPP).zip(self.buf.chunks_exact(3)) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
             }
         }
 
@@ -168,8 +174,11 @@ fn u24(b: &[u8]) -> u32 {
 }
 
 /// 只走一遍 chunk 表，收集 ANMF 头。不碰 VP8/VP8L 负载。
-fn scan_anmf(path: &Path) -> DecodeResult<Vec<AnmfHeader>> {
-    let mut f = BufReader::new(File::open(path)?);
+///
+/// 缓冲故意开得很小：每个 chunk 只读 8 字节头（ANMF 再多 16 字节），
+/// 用默认 8KB 缓冲会导致每帧白读 8KB。
+fn scan_anmf(file: &mut File) -> DecodeResult<Vec<AnmfHeader>> {
+    let mut f = BufReader::with_capacity(32, file);
     let mut head = [0u8; 12];
     f.read_exact(&mut head)?;
     if &head[0..4] != b"RIFF" || &head[8..12] != b"WEBP" {

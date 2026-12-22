@@ -222,9 +222,28 @@ impl FrameSource for ApngSource {
             None
         };
 
-        // 3. 合成
-        let rgba = self.to_rgba(&out, interlaced);
-        blit(&mut self.canvas, self.info.width, rect, &rgba, blend);
+        // 3. 合成：非交错 RGBA 直接引用解码缓冲，省掉一次整帧分配与拷贝
+        let sw = out.width as usize;
+        let sh = out.height as usize;
+        let bpp = out.color_type.samples();
+        let packed_rgba = !interlaced
+            && bpp == BPP
+            && rect.2 as usize == sw
+            && rect.3 as usize == sh
+            && out.line_size == sw * BPP
+            && sw * sh * BPP <= self.buf.len();
+        if packed_rgba {
+            blit(
+                &mut self.canvas,
+                self.info.width,
+                rect,
+                &self.buf[..sw * sh * BPP],
+                blend,
+            );
+        } else {
+            let rgba = self.to_rgba(&out, interlaced);
+            blit(&mut self.canvas, self.info.width, rect, &rgba, blend);
+        }
 
         self.prev = Some(PrevFrame {
             rect,

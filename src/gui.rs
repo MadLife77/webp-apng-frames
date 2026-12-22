@@ -5,9 +5,11 @@
 //! 作为库模块存在，`src/main.rs` 决定是走图形界面还是命令行，
 //! 最终只产出一个 exe。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -61,6 +63,11 @@ const R_ZONE: i32 = 12;
 const R_PILL: i32 = 8;
 const R_BTN: i32 = 8;
 
+// 帧卡片尺寸（布局 / 命中计算共用，避免每帧重建整个卡片列表）
+const CARD_W: i32 = 240;
+const CARD_H: i32 = 288;
+const CARD_GAP: i32 = 20;
+
 // 文字字号：标题 / 正文 / 次要 / 图标（沿用原版本字号）
 const F_TITLE: i32 = 28;
 const F_BODY: i32 = 21;
@@ -76,7 +83,8 @@ struct Frame {
     delay_ms: u32,
     w: u32,
     h: u32,
-    rgba: Vec<u8>,
+    /// RGBA 画布用 Arc 共享：导出时只增引用计数，不在锁内整帧拷贝
+    rgba: Arc<[u8]>,
     /// BGRA，给 StretchDIBits 用
     thumb: Vec<u8>,
     tw: u32,
@@ -108,9 +116,12 @@ struct Layout {
     combo: RECT,
     download: RECT,
     zip: RECT,
-    cards: Vec<RECT>,
     grid: RECT,
     combo_items: Vec<RECT>,
+    /// 网格列数 / 总卡片数 / 当前滚动位置：卡片矩形按需 O(1) 计算，不再预分配 Vec<RECT>
+    cols: i32,
+    card_count: usize,
+    scroll: i32,
     /// 网格内容超过可视高度时的可滚动上限
     scroll_max: i32,
     /// 纵向滚动条轨道 / 滑块
@@ -119,8 +130,66 @@ struct Layout {
     has_scroll: bool,
 }
 
+impl Layout {
+    /// 第 i 张卡片的屏幕矩形。
+    fn card_rect(&self, i: usize) -> RECT {
+        let cols = self.cols.max(1);
+        let col = i as i32 % cols;
+        let row = i as i32 / cols;
+        let cx = self.grid.left + col * (CARD_W + CARD_GAP);
+        let cy = self.grid.top + row * (CARD_H + CARD_GAP) - self.scroll;
+        RECT {
+            left: cx,
+            top: cy,
+            right: cx + CARD_W,
+            bottom: cy + CARD_H,
+        }
+    }
+
+    /// 坐标命中的卡片索引（与线性扫描 card_rect 等价，但 O(1)）。
+    fn card_index_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.cols <= 0 || self.card_count == 0 {
+            return None;
+        }
+        let dx = x - self.grid.left;
+        let dy = y + self.scroll - self.grid.top;
+        if dx < 0 || dy < 0 {
+            return None;
+        }
+        let col = dx / (CARD_W + CARD_GAP);
+        let row = dy / (CARD_H + CARD_GAP);
+        if col >= self.cols
+            || dx % (CARD_W + CARD_GAP) >= CARD_W
+            || dy % (CARD_H + CARD_GAP) >= CARD_H
+        {
+            return None;
+        }
+        let idx = (row * self.cols + col) as usize;
+        (idx < self.card_count).then_some(idx)
+    }
+
+    /// 当前视口内可见的卡片索引区间。
+    fn visible_cards(&self) -> std::ops::Range<usize> {
+        if self.card_count == 0 || self.cols <= 0 {
+            return 0..0;
+        }
+        let step_y = CARD_H + CARD_GAP;
+        let view_h = (self.grid.bottom - self.grid.top).max(0);
+        let rows = (self.card_count as i32 + self.cols - 1) / self.cols;
+        let first_row = ((self.scroll - CARD_H + step_y - 1).div_euclid(step_y)).max(0);
+        let last_row = ((self.scroll + view_h).div_euclid(step_y)).min(rows - 1);
+        if last_row < first_row {
+            return 0..0;
+        }
+        let start = (first_row as usize * self.cols as usize).min(self.card_count);
+        let end = ((last_row as usize + 1) * self.cols as usize).min(self.card_count);
+        start..end
+    }
+}
+
 struct App {
     frames: Vec<Frame>,
+    selected_count: usize,
     fmt: ExportFormat,
     canvas_w: u32,
     canvas_h: u32,
@@ -146,6 +215,8 @@ struct App {
     busy: bool,
     /// 当前正在运行的后台任务世代号；完成消息的世代与之不符则丢弃
     task_epoch: u64,
+    /// 复用的双缓冲后缓冲（仅窗口尺寸变化时重建）
+    back: Option<gdi::BackBuffer>,
     f_title: *mut c_void,
     f_body: *mut c_void,
     f_small: *mut c_void,
@@ -164,6 +235,7 @@ impl App {
         let out_dir = default_out_dir();
         Self {
             frames: Vec::new(),
+            selected_count: 0,
             fmt: ExportFormat::Png,
             canvas_w: 0,
             canvas_h: 0,
@@ -185,6 +257,7 @@ impl App {
             layout: Layout::default(),
             busy: false,
             task_epoch: 0,
+            back: None,
             f_title: std::ptr::null_mut(),
             f_body: std::ptr::null_mut(),
             f_small: std::ptr::null_mut(),
@@ -195,6 +268,7 @@ impl App {
 
     fn reset(&mut self) {
         self.frames.clear();
+        self.selected_count = 0;
         self.canvas_w = 0;
         self.canvas_h = 0;
         self.file_bytes = 0;
@@ -324,21 +398,56 @@ fn hit(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+// 绘制热路径固定颜色/样式的 GDI 画刷与画笔线程内缓存：
+// 每次重绘不再为每张卡片反复 Create/Delete 同一批对象（种类有界，进程退出由系统回收）。
+thread_local! {
+    static BRUSH_CACHE: RefCell<HashMap<u32, HGDIOBJ>> = RefCell::new(HashMap::new());
+    static PEN_CACHE: RefCell<HashMap<(i32, i32, u32), HGDIOBJ>> = RefCell::new(HashMap::new());
+}
+
+fn cached_brush(color: u32) -> Option<HGDIOBJ> {
+    BRUSH_CACHE.with(|cache| {
+        let hit = cache.borrow().get(&color).copied();
+        if let Some(h) = hit {
+            return Some(h);
+        }
+        let h = unsafe { CreateSolidBrush(color) };
+        if gdi::is_invalid(h) {
+            return None;
+        }
+        cache.borrow_mut().insert(color, h);
+        Some(h)
+    })
+}
+
+fn cached_pen(style: i32, width: i32, color: u32) -> Option<HGDIOBJ> {
+    PEN_CACHE.with(|cache| {
+        let key = (style, width, color);
+        let hit = cache.borrow().get(&key).copied();
+        if let Some(h) = hit {
+            return Some(h);
+        }
+        let h = unsafe { CreatePen(style, width, color) };
+        if gdi::is_invalid(h) {
+            return None;
+        }
+        cache.borrow_mut().insert(key, h);
+        Some(h)
+    })
+}
+
 /// 实心圆角矩形。
 ///
-/// 画刷与画笔都走 `gdi` 守卫：选入顺序 -> 还原顺序 -> 删除顺序由 RAII 保证，
-/// 不会像 v1.0 那样把「取回的旧对象」和「新建的对象」混在一起还原/删除。
+/// 画刷从线程缓存借用、NULL_PEN 是库存对象，选入顺序由 RAII 守卫逆序还原。
 unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, color: u32) {
-    let Ok(brush) = gdi::SolidBrush::new(color) else {
+    let Some(brush) = cached_brush(color) else {
         return;
     };
-    let Ok(pen) = gdi::GdiPen::new(PS_NULL, 0, 0) else {
+    let nb = gdi::null_pen();
+    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, brush) else {
         return;
     };
-    let Ok(_brush) = brush.select(hdc) else {
-        return;
-    };
-    let Ok(_pen) = pen.select(hdc) else {
+    let Ok(_pen) = gdi::Selected::new_borrowed(hdc, nb) else {
         return;
     };
     RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
@@ -346,17 +455,17 @@ unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, color: u32) {
 
 /// 圆角矩形描边。
 ///
-/// 画笔先建、NULL_BRUSH 是库存对象（不可删），两者都选入 DC；
+/// 画笔从线程缓存借用、NULL_BRUSH 是库存对象，两者都选入 DC；
 /// 守卫按逆序还原：先还原画笔，再还原画刷。
 unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: i32, dashed: bool) {
-    let Ok(pen) = gdi::GdiPen::new(if dashed { PS_DASH } else { PS_SOLID }, width, color) else {
+    let Some(pen) = cached_pen(if dashed { PS_DASH } else { PS_SOLID }, width, color) else {
         return;
     };
     let nb = gdi::null_brush();
-    let Ok(_brush) = (unsafe { gdi::Selected::new_borrowed(hdc, nb) }) else {
+    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, nb) else {
         return;
     };
-    let Ok(_pen) = pen.select(hdc) else {
+    let Ok(_pen) = gdi::Selected::new_borrowed(hdc, pen) else {
         return;
     };
     RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
@@ -364,14 +473,14 @@ unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: i32, 
 
 /// 下拉箭头：折线箭头，up 为真时朝上，否则朝下。
 unsafe fn chevron(hdc: HDC, cx: i32, cy: i32, half: i32, color: u32, up: bool) {
-    let Ok(pen) = gdi::GdiPen::new(PS_SOLID, 2, color) else {
+    let Some(pen) = cached_pen(PS_SOLID, 2, color) else {
         return;
     };
     let nb = gdi::null_brush();
     let Ok(_brush) = gdi::Selected::new_borrowed(hdc, nb) else {
         return;
     };
-    let Ok(_pen) = pen.select(hdc) else {
+    let Ok(_pen) = gdi::Selected::new_borrowed(hdc, pen) else {
         return;
     };
     let (p1, p2, p3) = if up {
@@ -457,33 +566,48 @@ fn make_thumb(rgba: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     let tw = ((w as f32 * scale).round() as u32).max(1);
     let th = ((h as f32 * scale).round() as u32).max(1);
     let mut out = vec![0u8; (tw * th * 4) as usize];
+    let wu = w as usize;
+    let twu = tw as usize;
+
+    // 源区间与缩放系数与旧实现完全一致，只是把浮点计算提到循环外、按整行切片求和
     let sx = w as f32 / tw as f32;
     let sy = h as f32 / th as f32;
+    let mut x_ranges: Vec<(usize, usize)> = Vec::with_capacity(twu);
+    for x in 0..tw {
+        let x0 = (x as f32 * sx) as u32;
+        let x1 = (((x + 1) as f32 * sx).ceil() as u32).min(w);
+        x_ranges.push((x0 as usize, x1.max(x0 + 1).min(w) as usize));
+    }
+    let mut y_ranges: Vec<(usize, usize)> = Vec::with_capacity(th as usize);
     for y in 0..th {
+        let y0 = (y as f32 * sy) as u32;
+        let y1 = (((y + 1) as f32 * sy).ceil() as u32).min(h);
+        y_ranges.push((y0 as usize, y1.max(y0 + 1).min(h) as usize));
+    }
+
+    for y in 0..th {
+        let (y0, y1) = y_ranges[y as usize];
         for x in 0..tw {
-            let x0 = (x as f32 * sx) as u32;
-            let y0 = (y as f32 * sy) as u32;
-            let x1 = (((x + 1) as f32 * sx).ceil() as u32).min(w);
-            let y1 = (((y + 1) as f32 * sy).ceil() as u32).min(h);
-            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            for yy in y0..y1.max(y0 + 1).min(h) {
-                for xx in x0..x1.max(x0 + 1).min(w) {
-                    let o = ((yy * w + xx) * 4) as usize;
-                    r += rgba[o] as u32;
-                    g += rgba[o + 1] as u32;
-                    b += rgba[o + 2] as u32;
-                    a += rgba[o + 3] as u32;
-                    n += 1;
+            let (x0, x1) = x_ranges[x as usize];
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for yy in y0..y1 {
+                let row_start = (yy * wu + x0) * 4;
+                let row_end = (yy * wu + x1) * 4;
+                for px in rgba[row_start..row_end].chunks_exact(4) {
+                    r += px[0] as u32;
+                    g += px[1] as u32;
+                    b += px[2] as u32;
+                    a += px[3] as u32;
                 }
             }
-            let n = n.max(1);
-            let o = ((y * tw + x) * 4) as usize;
+            let n = ((y1 - y0) * (x1 - x0)).max(1) as u32;
+            let o = (y as usize * twu + x as usize) * 4;
             // 缩略图铺白底：StretchDIBits 不认 alpha，直接把透明区合到白色上
-            let a = (a / n) as u32;
+            let a = a / n;
             let inv = 255 - a;
-            out[o] = ((b / n) as u32 * a / 255 + inv) as u8;
-            out[o + 1] = ((g / n) as u32 * a / 255 + inv) as u8;
-            out[o + 2] = ((r / n) as u32 * a / 255 + inv) as u8;
+            out[o] = ((b / n) * a / 255 + inv) as u8;
+            out[o + 1] = ((g / n) * a / 255 + inv) as u8;
+            out[o + 2] = ((r / n) * a / 255 + inv) as u8;
             out[o + 3] = 255;
         }
     }
@@ -589,7 +713,8 @@ fn decode_paths(paths: &[PathBuf]) -> LoadOutcome {
                         delay_ms: meta.delay_ms,
                         w: info.width,
                         h: info.height,
-                        rgba: canvas.clone(),
+                        // 直接移交画布所有权，省掉每帧一次整幅 clone
+                        rgba: Arc::from(std::mem::take(&mut canvas)),
                         thumb,
                         tw,
                         th,
@@ -706,25 +831,97 @@ fn do_export(only_selected: bool) {
         return;
     }
 
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(idxs.len());
+    let snapshot = |i: usize| -> (Arc<[u8]>, u32, u32) {
+        let app = app().lock().unwrap();
+        let f = &app.frames[i];
+        (Arc::clone(&f.rgba), f.w, f.h)
+    };
+
     let mut encode_failed = 0usize;
-    for &i in &idxs {
-        let (rgba, w, h) = {
-            let app = app().lock().unwrap();
-            let f = &app.frames[i];
-            (f.rgba.clone(), f.w, f.h)
-        };
-        match fmt.encode(&rgba, w, h) {
-            Ok(data) => entries.push((render::frame_name(i as u32, fmt.ext()), data)),
-            Err(_) => {
-                // 记录失败数：部分帧编码失败时也要如实告知用户，
-                // 否则会出现「说导出了 N 张，实际少了 M 张」的对不上。
-                encode_failed += 1;
-                continue;
+    let mut written = 0usize;
+    let mut result: Result<(), String> = Ok(());
+
+    if only_selected {
+        // 逐帧编码完立刻写盘，不再先把所有编码结果攒在内存里
+        for &i in &idxs {
+            let (rgba, w, h) = snapshot(i);
+            let data = match fmt.encode(&rgba, w, h) {
+                Ok(d) => d,
+                Err(_) => {
+                    // 记录失败数：部分帧编码失败时也要如实告知用户，
+                    // 否则会出现「说导出了 N 张，实际少了 M 张」的对不上。
+                    encode_failed += 1;
+                    continue;
+                }
+            };
+            let name = render::frame_name(i as u32, fmt.ext());
+            if let Err(e) = render::write_file(&dir, &name, &data) {
+                result = Err(e.to_string());
+                break;
             }
+            written += 1;
+        }
+    } else {
+        // 边编码边写入 ZIP 临时文件：只保留很小的中央目录，避免整包二次拷贝；
+        // 全部写完后再按最终帧数重命名成原有命名格式。
+        const TMP_ZIP: &str = ".wapng-frames.tmp.zip";
+        let mut zip: Option<render::ZipWriter<std::io::BufWriter<std::fs::File>>> = None;
+        for &i in &idxs {
+            let (rgba, w, h) = snapshot(i);
+            let data = match fmt.encode(&rgba, w, h) {
+                Ok(d) => d,
+                Err(_) => {
+                    encode_failed += 1;
+                    continue;
+                }
+            };
+            if zip.is_none() {
+                let created = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::File::create(dir.join(TMP_ZIP)));
+                match created {
+                    Ok(file) => {
+                        zip = Some(render::ZipWriter::new(std::io::BufWriter::new(file)));
+                    }
+                    Err(e) => {
+                        result = Err(e.to_string());
+                        break;
+                    }
+                }
+            }
+            let name = render::frame_name(i as u32, fmt.ext());
+            if let Some(zw) = zip.as_mut() {
+                if let Err(e) = zw.add_entry(&name, &data) {
+                    result = Err(e.to_string());
+                    break;
+                }
+            }
+            written += 1;
+        }
+        let tmp_path = dir.join(TMP_ZIP);
+        if result.is_ok() && written > 0 {
+            let final_name = format!("wapng-frames-{}x-{}.zip", written, fmt.ext());
+            let finalized = match zip.take().expect("written > 0 时 zip 必然已创建").finish() {
+                Ok(buf) => match buf.into_inner() {
+                    Ok(file) => {
+                        drop(file);
+                        std::fs::rename(&tmp_path, dir.join(&final_name)).map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.into_error().to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = finalized {
+                let _ = std::fs::remove_file(&tmp_path);
+                result = Err(e);
+            }
+        } else if result.is_err() {
+            // 先释放文件句柄再清理临时文件（Windows 下打开中的文件不能删）
+            drop(zip.take());
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
-    if entries.is_empty() {
+
+    if result.is_ok() && written == 0 {
         let mut app = app().lock().unwrap();
         app.say(
             if encode_failed > 0 {
@@ -737,37 +934,16 @@ fn do_export(only_selected: bool) {
         return;
     }
 
-    let count = entries.len();
-    let result = if only_selected {
-        let mut last_err = None;
-        for (name, data) in &entries {
-            if let Err(e) = render::write_file(&dir, name, data) {
-                last_err = Some(e);
-                break;
-            }
-        }
-        match last_err {
-            Some(e) => Err(e.to_string()),
-            None => Ok(()),
-        }
-    } else {
-        let zip_name = format!("wapng-frames-{}x-{}.zip", count, fmt.ext());
-        let bytes = render::make_zip(&entries);
-        render::write_file(&dir, &zip_name, &bytes)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    };
-
     let mut app = app().lock().unwrap();
     match result {
         Ok(()) => {
             if encode_failed > 0 {
                 app.say(
-                    format!("已下载 {} 张图（{} 帧编码失败已跳过）", count, encode_failed),
+                    format!("已下载 {} 张图（{} 帧编码失败已跳过）", written, encode_failed),
                     false,
                 );
             } else {
-                app.say(format!("已成功下载 {} 张图", count), true);
+                app.say(format!("已成功下载 {} 张图", written), true);
             }
         }
         Err(e) => app.say(format!("写入失败：{}", e), false),
@@ -890,7 +1066,7 @@ fn paste_frames(img: crate::clipboard::ClipImage) -> LoadOutcome {
         delay_ms: 0,
         w: img.width,
         h: img.height,
-        rgba: img.rgba,
+        rgba: Arc::from(img.rgba),
         thumb,
         tw,
         th,
@@ -976,25 +1152,13 @@ fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: boo
         bottom: l.grid.bottom,
     };
 
-    let gap = 20;
-    let card_w = 240;
-    let card_h = 288;
     // 卡片可用宽度让出滚动条轨道
     let content_right = l.scrollbar.left - 8;
-    let avail = (content_right - l.grid.left).max(card_w);
-    let cols = ((avail + gap) / (card_w + gap)).max(1);
-    for i in 0..n_cards {
-        let col = i as i32 % cols;
-        let row = i as i32 / cols;
-        let cx = l.grid.left + col * (card_w + gap);
-        let cy = l.grid.top + row * (card_h + gap) - scroll;
-        l.cards.push(RECT {
-            left: cx,
-            top: cy,
-            right: cx + card_w,
-            bottom: cy + card_h,
-        });
-    }
+    let avail = (content_right - l.grid.left).max(CARD_W);
+    let cols = ((avail + CARD_GAP) / (CARD_W + CARD_GAP)).max(1);
+    l.cols = cols;
+    l.card_count = n_cards;
+    l.scroll = scroll;
 
     if combo_open {
         for i in 0..ExportFormat::ALL.len() {
@@ -1010,7 +1174,7 @@ fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: boo
 
     // 内容高度超出可视高度时才有滚动空间
     let rows = (n_cards as i32 + cols - 1) / cols;
-    let content_h = (rows * (card_h + gap) - gap).max(0);
+    let content_h = (rows * (CARD_H + CARD_GAP) - CARD_GAP).max(0);
     let view_h = (l.grid.bottom - l.grid.top).max(0);
     l.scroll_max = (content_h - view_h).max(0);
     l.has_scroll = l.scroll_max > 0;
@@ -1052,21 +1216,25 @@ unsafe fn paint(hwnd: HWND) {
     let cw = rc.right;
     let ch = rc.bottom;
 
-    // 双缓冲：内存 DC + 位图。位图选入/还原/删除全部由 RAII 守卫负责，
-    // 避免 v1.0 那种「位图未还原就 DeleteObject」导致 DC 残留野指针。
-    let Ok((mdc, _bmp_guard)) = gdi::SelectedBitmap::new(hdc, cw, ch) else {
+    let mut app = app().lock().unwrap();
+
+    // 双缓冲：复用的内存 DC + 兼容位图，仅窗口尺寸变化时重建，
+    // 避免每次重绘都分配/释放整窗大小的位图（1240×940 约 4.6MB）。
+    if app.back.as_ref().map_or(true, |b| b.width() != cw || b.height() != ch) {
+        app.back = gdi::BackBuffer::new(hdc, cw, ch);
+    }
+    let Some(mdc) = app.back.as_ref().map(|b| b.dc()) else {
+        drop(app);
         EndPaint(hwnd, &ps);
         return;
     };
 
     // 铺页面底色：FillRect 直接接受画刷句柄，不需要选入 DC
-    if let Ok(page) = gdi::SolidBrush::new(C_PAGE) {
-        FillRect(mdc, &rc, page.as_raw() as HBRUSH);
+    if let Some(page) = cached_brush(C_PAGE) {
+        FillRect(mdc, &rc, page as HBRUSH);
     }
 
     {
-        let mut app = app().lock().unwrap();
-
         if app.f_title.is_null() {
             let face = wide("Microsoft YaHei UI");
             app.f_title = CreateFontW(F_TITLE, 0, 0, 0, 700, 0, 0, 0, 134, 0, 0, 4, 0, face.as_ptr());
@@ -1225,10 +1393,10 @@ unsafe fn paint(hwnd: HWND) {
         let acy = (l.combo.top + l.combo.bottom) / 2;
         chevron(mdc, acx, acy, 5, C_BLUE, app.combo_open);
 
-        let dl_label = if app.selected().is_empty() {
+        let dl_label = if app.selected_count == 0 {
             "下载选中".to_string()
         } else {
-            format!("下载选中 ({})", app.selected().len())
+            format!("下载选中 ({})", app.selected_count)
         };
         button(mdc, app.f_body, &l.download, &dl_label, C_BLUE, C_CARD, true);
         button(mdc, app.f_body, &l.zip, "打包全部为 ZIP", C_CARD, C_TEXT, false);
@@ -1267,7 +1435,9 @@ unsafe fn paint(hwnd: HWND) {
             );
         }
 
-        for (i, card) in l.cards.iter().enumerate() {
+        for i in l.visible_cards() {
+            let card = l.card_rect(i);
+            let card = &card;
             if card.bottom < l.grid.top || card.top > l.grid.bottom {
                 continue;
             }
@@ -1319,11 +1489,11 @@ unsafe fn paint(hwnd: HWND) {
                 right: card.right - 8,
                 bottom: card.bottom - 41,
             };
-            // 分隔线：画笔 + NULL_BRUSH（库存对象），都走 RAII 逆序还原
-            if let Ok(pen) = gdi::GdiPen::new(PS_SOLID, 1, C_LINE) {
+            // 分隔线：缓存画笔 + NULL_BRUSH（库存对象），都走 RAII 逆序还原
+            if let Some(pen) = cached_pen(PS_SOLID, 1, C_LINE) {
                 let nb = gdi::null_brush();
                 if let Ok(_brush) = gdi::Selected::new_borrowed(mdc, nb) {
-                    if let Ok(_pen) = pen.select(mdc) {
+                    if let Ok(_pen) = gdi::Selected::new_borrowed(mdc, pen) {
                         MoveToEx(mdc, line.left, line.top, std::ptr::null_mut());
                         LineTo(mdc, line.right, line.top);
                     }
@@ -1447,10 +1617,7 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
-    // 收尾顺序很重要：先让位图守卫析构（还原位图 -> 删除位图），
-    // 再删内存 DC。若先 DeleteDC，DC 里的位图句柄就悬空了。
-    drop(_bmp_guard);
-    DeleteDC(mdc);
+    drop(app);
     EndPaint(hwnd, &ps);
 }
 
@@ -1465,14 +1632,14 @@ unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
         right: cx + half_w,
         bottom: cy + half_h,
     };
-    let Ok(pen) = gdi::GdiPen::new(PS_SOLID, 3, color) else {
+    let Some(pen) = cached_pen(PS_SOLID, 3, color) else {
         return;
     };
     let nb = gdi::null_brush();
     let Ok(_brush) = gdi::Selected::new_borrowed(hdc, nb) else {
         return;
     };
-    let Ok(_pen) = pen.select(hdc) else {
+    let Ok(_pen) = gdi::Selected::new_borrowed(hdc, pen) else {
         return;
     };
     RoundRect(hdc, frame.left, frame.top, frame.right, frame.bottom, 14, 14);
@@ -1494,10 +1661,10 @@ unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
     );
 
     // 山
-    let Ok(brush) = gdi::SolidBrush::new(color) else {
+    let Some(brush) = cached_brush(color) else {
         return;
     };
-    let Ok(_brush) = brush.select(hdc) else {
+    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, brush) else {
         return;
     };
     let up = frame.bottom - 6;
@@ -1574,10 +1741,8 @@ fn hit_action(l: &Layout, x: i32, y: i32) -> Action {
     if hit(&l.zip, x, y) {
         return Action::Zip;
     }
-    for (i, r) in l.cards.iter().enumerate() {
-        if hit(r, x, y) {
-            return Action::Card(i);
-        }
+    if let Some(i) = l.card_index_at(x, y) {
+        return Action::Card(i);
     }
     Action::None
 }
@@ -1631,13 +1796,29 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         match action {
             Action::Zone => {}
             Action::Card(i) => {
-                if let Some(f) = app.frames.get_mut(i) {
+                let now = if let Some(f) = app.frames.get_mut(i) {
                     f.sel = !f.sel;
+                    Some(f.sel)
+                } else {
+                    None
+                };
+                if let Some(sel) = now {
+                    if sel {
+                        app.selected_count += 1;
+                    } else {
+                        app.selected_count = app.selected_count.saturating_sub(1);
+                    }
                 }
             }
             Action::Clear => app.reset(),
-            Action::SelectAll => app.frames.iter_mut().for_each(|f| f.sel = true),
-            Action::SelectNone => app.frames.iter_mut().for_each(|f| f.sel = false),
+            Action::SelectAll => {
+                app.frames.iter_mut().for_each(|f| f.sel = true);
+                app.selected_count = app.frames.len();
+            }
+            Action::SelectNone => {
+                app.frames.iter_mut().for_each(|f| f.sel = false);
+                app.selected_count = 0;
+            }
             Action::Combo => app.combo_open = !app.combo_open,
             Action::ComboPick(i) => {
                 app.fmt = ExportFormat::ALL[i];
@@ -1742,11 +1923,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // 悬停在滚动条轨道上时不判定卡片悬停
                 let over_bar = l.has_scroll && hit(&l.scrollbar, x, y);
-                let card = if over_bar {
-                    None
-                } else {
-                    l.cards.iter().position(|r| hit(r, x, y))
-                };
+                let card = if over_bar { None } else { l.card_index_at(x, y) };
                 if card != app.hover_card {
                     app.hover_card = card;
                     changed = true;
@@ -1789,20 +1966,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         crate::droptarget::WM_APP_DRAG_LEAVE => {
-            {
+            let changed = {
                 let mut app = app().lock().unwrap();
+                let was = app.drag_over;
                 app.drag_over = false;
+                was
+            };
+            if changed {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
-            InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
         crate::droptarget::WM_APP_DRAG_OVER => {
-            // 鼠标正拖着文件悬停在窗口上：高亮上传区
-            {
+            // 鼠标正拖着文件悬停在窗口上：高亮上传区（状态未变不重绘，DragOver 会高频重复到达）
+            let changed = {
                 let mut app = app().lock().unwrap();
+                let was = app.drag_over;
                 app.drag_over = true;
+                !was
+            };
+            if changed {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
-            InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
         WM_KEYDOWN => {
@@ -1965,3 +2150,97 @@ pub fn run_with_files(files: Vec<PathBuf>) {
 
 #[allow(dead_code)]
 fn _unused(_: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 优化前的缩略图实现，用于逐字节核对优化后的 `make_thumb` 输出一致。
+    fn make_thumb_ref(rgba: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+        let max_w = 212.0f32;
+        let max_h = 220.0f32;
+        let scale = (max_w / w as f32).min(max_h / h as f32).min(1.0);
+        let tw = ((w as f32 * scale).round() as u32).max(1);
+        let th = ((h as f32 * scale).round() as u32).max(1);
+        let mut out = vec![0u8; (tw * th * 4) as usize];
+        let sx = w as f32 / tw as f32;
+        let sy = h as f32 / th as f32;
+        for y in 0..th {
+            for x in 0..tw {
+                let x0 = (x as f32 * sx) as u32;
+                let y0 = (y as f32 * sy) as u32;
+                let x1 = (((x + 1) as f32 * sx).ceil() as u32).min(w);
+                let y1 = (((y + 1) as f32 * sy).ceil() as u32).min(h);
+                let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for yy in y0..y1.max(y0 + 1).min(h) {
+                    for xx in x0..x1.max(x0 + 1).min(w) {
+                        let o = ((yy * w + xx) * 4) as usize;
+                        r += rgba[o] as u32;
+                        g += rgba[o + 1] as u32;
+                        b += rgba[o + 2] as u32;
+                        a += rgba[o + 3] as u32;
+                        n += 1;
+                    }
+                }
+                let n = n.max(1);
+                let o = ((y * tw + x) * 4) as usize;
+                let a = (a / n) as u32;
+                let inv = 255 - a;
+                out[o] = ((b / n) as u32 * a / 255 + inv) as u8;
+                out[o + 1] = ((g / n) as u32 * a / 255 + inv) as u8;
+                out[o + 2] = ((r / n) as u32 * a / 255 + inv) as u8;
+                out[o + 3] = 255;
+            }
+        }
+        (tw, th, out)
+    }
+
+    #[test]
+    fn make_thumb_fast_matches_reference() {
+        let cases: [(u32, u32); 5] = [(37, 53), (300, 200), (1080, 1440), (8, 8), (1, 1)];
+        for (w, h) in cases {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            let mut s = 123456789u32;
+            for px in rgba.chunks_exact_mut(4) {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                px[0] = s as u8;
+                px[1] = (s >> 8) as u8;
+                px[2] = (s >> 16) as u8;
+                px[3] = (s >> 24) as u8;
+            }
+            let got = make_thumb(&rgba, w, h);
+            let want = make_thumb_ref(&rgba, w, h);
+            assert_eq!((got.0, got.1), (want.0, want.1), "w={w} h={h} 尺寸不一致");
+            assert_eq!(got.2, want.2, "w={w} h={h} 缩略图像素不一致");
+        }
+    }
+
+    #[test]
+    fn card_layout_helpers_match_rects() {
+        let mut l = Layout::default();
+        l.grid = RECT {
+            left: 24,
+            top: 428,
+            right: 1216,
+            bottom: 900,
+        };
+        l.cols = 4;
+        l.card_count = 37;
+        l.scroll = 640;
+        for i in 0..37usize {
+            let r = l.card_rect(i);
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
+            assert_eq!(l.card_index_at(cx, cy), Some(i), "i={i}");
+            assert_eq!(l.card_index_at(r.right + 5, cy), None, "间隙不应命中 i={i}");
+        }
+        let vis: Vec<usize> = l.visible_cards().collect();
+        let expected: Vec<usize> = (0..37)
+            .filter(|&i| {
+                let r = l.card_rect(i);
+                !(r.bottom < l.grid.top || r.top > l.grid.bottom)
+            })
+            .collect();
+        assert_eq!(vis, expected);
+    }
+}

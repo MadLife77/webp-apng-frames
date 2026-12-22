@@ -258,6 +258,74 @@ impl Drop for SelectedBitmap {
     }
 }
 
+/// 可跨帧复用的双缓冲后缓冲（内存 DC + 兼容位图）。
+///
+/// 只在窗口尺寸变化时重建，避免每次 `WM_PAINT` 都创建/销毁一张整窗位图。
+pub struct BackBuffer {
+    hdc: HDC,
+    bitmap: HGDIOBJ,
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl BackBuffer {
+    /// 新建内存 DC 与兼容位图，并把位图选入 DC。
+    pub unsafe fn new(wnd_hdc: HDC, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let hdc = CreateCompatibleDC(wnd_hdc);
+        if hdc.is_null() {
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(wnd_hdc, width, height);
+        if is_invalid(bitmap) {
+            DeleteDC(hdc);
+            return None;
+        }
+        let previous = SelectObject(hdc, bitmap);
+        if is_invalid(previous) {
+            DeleteObject(bitmap);
+            DeleteDC(hdc);
+            return None;
+        }
+        Some(Self {
+            hdc,
+            bitmap,
+            previous,
+            width,
+            height,
+        })
+    }
+
+    pub fn dc(&self) -> HDC {
+        self.hdc
+    }
+
+    pub fn width(&self) -> i32 {
+        self.width
+    }
+
+    pub fn height(&self) -> i32 {
+        self.height
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous.is_null() {
+                SelectObject(self.hdc, self.previous);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            DeleteDC(self.hdc);
+        }
+    }
+}
+
 /// 当前进程的 GDI 对象数与 USER 对象数（GetGuiResources）。
 /// 用于回归测试断言「反复重绘 / 反复加载不会泄漏 GDI 资源」。
 pub fn gui_resource_counts() -> (u32, u32) {
