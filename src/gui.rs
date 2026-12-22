@@ -14,7 +14,9 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
     OFN_NOCHANGEDIR, OPENFILENAMEW,
@@ -23,9 +25,13 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_V,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    VK_ESCAPE, VK_V,
 };
-use windows_sys::Win32::UI::Shell::DragAcceptFiles;
+use windows_sys::Win32::UI::Shell::{
+    DragAcceptFiles, SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::decode;
@@ -68,6 +74,17 @@ const CARD_W: i32 = 240;
 const CARD_H: i32 = 288;
 const CARD_GAP: i32 = 20;
 
+// 左下角导出目录选择器尺寸：主框与下拉行使用统一的路径文本宽度 DIR_PATH_W
+const DIR_BOX_LEFT: i32 = 126;
+const DIR_BOX_W: i32 = 420;
+const DIR_PATH_W: i32 = 366;
+const DIR_ROW_H: i32 = 30;
+const DIR_ROW_GAP: i32 = 4;
+const DIR_PANEL_PAD: i32 = 6;
+const DIR_DELETE_W: i32 = 24;
+const DIR_DELETE_H: i32 = 22;
+const MAX_RECENT_DIRS: usize = 5;
+
 // 文字字号：标题 / 正文 / 次要 / 图标（沿用原版本字号）
 const F_TITLE: i32 = 28;
 const F_BODY: i32 = 21;
@@ -104,6 +121,10 @@ enum Action {
     Download,
     Zip,
     Card(usize),
+    DirBox,
+    DirPick(usize),
+    DirDelete(usize),
+    DirBrowse,
 }
 
 #[derive(Default)]
@@ -128,6 +149,13 @@ struct Layout {
     scrollbar: RECT,
     thumb: RECT,
     has_scroll: bool,
+    /// 左下角导出目录选择器：主框 / 上拉的历史路径面板 / 每行路径与删除按钮 / “选择文件夹…”行
+    dir_box: RECT,
+    dir_panel: RECT,
+    dir_rows: Vec<RECT>,
+    dir_deletes: Vec<RECT>,
+    dir_pick: RECT,
+    dir_menu_open: bool,
 }
 
 impl Layout {
@@ -197,6 +225,15 @@ struct App {
     file_count: u32,
     duration_ms: u64,
     out_dir: PathBuf,
+    /// 选择过的导出目录（最近优先，最多 MAX_RECENT_DIRS 条）
+    recent_dirs: Vec<PathBuf>,
+    dir_menu_open: bool,
+    hover_dir_box: bool,
+    hover_dir_item: Option<usize>,
+    hover_dir_delete: Option<usize>,
+    hover_dir_pick: bool,
+    /// 是否已向系统注册 WM_MOUSELEAVE 跟踪
+    mouse_tracked: bool,
     bubble: Option<(String, bool, Instant)>,
     /// 最近一次导入中失败的文件及其具体原因
     load_errors: Vec<String>,
@@ -232,7 +269,7 @@ unsafe impl Sync for App {}
 
 impl App {
     fn new() -> Self {
-        let out_dir = default_out_dir();
+        let (out_dir, recent_dirs) = load_prefs();
         Self {
             frames: Vec::new(),
             selected_count: 0,
@@ -243,6 +280,13 @@ impl App {
             file_count: 0,
             duration_ms: 0,
             out_dir,
+            recent_dirs,
+            dir_menu_open: false,
+            hover_dir_box: false,
+            hover_dir_item: None,
+            hover_dir_delete: None,
+            hover_dir_pick: false,
+            mouse_tracked: false,
             bubble: None,
             load_errors: Vec::new(),
             combo_open: false,
@@ -281,6 +325,13 @@ impl App {
         self.load_errors.clear();
     }
 
+    /// 选中新的导出目录：更新当前值，写入最近缓存（去重、最近优先、最多 5 条）并持久化。
+    fn remember_dir(&mut self, dir: PathBuf) {
+        self.out_dir = dir;
+        push_recent(&mut self.recent_dirs, self.out_dir.clone());
+        save_prefs(&self.out_dir, &self.recent_dirs);
+    }
+
     fn selected(&self) -> Vec<usize> {
         (0..self.frames.len()).filter(|&i| self.frames[i].sel).collect()
     }
@@ -302,6 +353,73 @@ impl App {
 fn default_out_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
     PathBuf::from(home).join("Downloads").join("webp_apng")
+}
+
+/// 最近导出目录的持久化文件：`%LOCALAPPDATA%\wapng-split\recent_dirs.txt`。
+fn prefs_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+        })?;
+    Some(base.join("wapng-split").join("recent_dirs.txt"))
+}
+
+/// 把目录放进最近列表：去重、置顶、最多 5 条。
+fn push_recent(recent: &mut Vec<PathBuf>, dir: PathBuf) {
+    recent.retain(|p| p != &dir);
+    recent.insert(0, dir);
+    recent.truncate(MAX_RECENT_DIRS);
+}
+
+/// 解析持久化内容：第一行是当前导出目录，其后每行一条最近路径。
+fn parse_prefs(content: &str, default_dir: PathBuf) -> (PathBuf, Vec<PathBuf>) {
+    let mut lines = content.lines().filter(|l| !l.is_empty());
+    let out_dir = lines
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_dir.clone());
+    let mut recent = Vec::new();
+    for line in lines {
+        let p = PathBuf::from(line);
+        if recent.contains(&p) {
+            continue;
+        }
+        recent.push(p);
+        if recent.len() >= MAX_RECENT_DIRS {
+            break;
+        }
+    }
+    (out_dir, recent)
+}
+
+fn load_prefs() -> (PathBuf, Vec<PathBuf>) {
+    let default_dir = default_out_dir();
+    let Some(path) = prefs_path() else {
+        return (default_dir, Vec::new());
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(content) => parse_prefs(&content, default_dir),
+        Err(_) => (default_dir, Vec::new()),
+    }
+}
+
+fn save_prefs(out_dir: &Path, recent: &[PathBuf]) {
+    let Some(path) = prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut content = String::new();
+    content.push_str(&out_dir.to_string_lossy());
+    content.push('\n');
+    for p in recent.iter().take(MAX_RECENT_DIRS) {
+        content.push_str(&p.to_string_lossy());
+        content.push('\n');
+    }
+    let _ = std::fs::write(&path, content);
 }
 
 static APP: OnceLock<Mutex<App>> = OnceLock::new();
@@ -555,6 +673,35 @@ fn text_width(hdc: HDC, font: *mut c_void, s: &str) -> i32 {
         );
         r.right - r.left
     }
+}
+
+/// 把路径截断到固定像素宽度内，超出部分以 "..." 结尾（保持各行长度统一）。
+fn ellipsize_path(hdc: HDC, font: *mut c_void, s: &str, max_w: i32) -> String {
+    let budget = (max_w - 2).max(0);
+    if text_width(hdc, font, s) <= budget {
+        return s.to_string();
+    }
+    const ELLIPSIS: &str = "...";
+    let ew = text_width(hdc, font, ELLIPSIS);
+    if budget <= ew {
+        return ELLIPSIS.to_string();
+    }
+    let rest = budget - ew;
+    let chars: Vec<char> = s.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let probe: String = chars[..mid].iter().collect();
+        if text_width(hdc, font, &probe) <= rest {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push_str(ELLIPSIS);
+    out
 }
 
 // ---------------------------------------------------------------- 缩略图
@@ -994,6 +1141,35 @@ unsafe fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
     }
 }
 
+// ---------------------------------------------------------------- 目录选择
+
+/// 弹出系统“选择文件夹”对话框；取消或失败返回 None。
+unsafe fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
+    let title = wide("选择导出目录");
+    let mut display = vec![0u16; 260];
+    let mut bi: BROWSEINFOW = std::mem::zeroed();
+    bi.hwndOwner = hwnd;
+    bi.pszDisplayName = display.as_mut_ptr();
+    bi.lpszTitle = title.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    let pidl = SHBrowseForFolderW(&bi);
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path_buf = vec![0u16; 32768];
+    let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != 0;
+    CoTaskMemFree(pidl as *const c_void);
+    if !ok {
+        return None;
+    }
+    let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path_buf[..len]);
+    Some(PathBuf::from(path))
+}
+
 // ---------------------------------------------------------------- 拖拽上传
 
 /// 处理 WM_DROPFILES：取出文件并交给后台解码。
@@ -1087,7 +1263,15 @@ fn paste_frames(img: crate::clipboard::ClipImage) -> LoadOutcome {
 
 // ---------------------------------------------------------------- 绘制
 
-fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: bool) -> Layout {
+fn compute_layout(
+    cw: i32,
+    ch: i32,
+    n_cards: usize,
+    scroll: i32,
+    combo_open: bool,
+    dir_menu_open: bool,
+    n_recent_dirs: usize,
+) -> Layout {
     let pad = 24;
     let mut l = Layout::default();
 
@@ -1142,6 +1326,55 @@ fn compute_layout(cw: i32, ch: i32, n_cards: usize, scroll: i32, combo_open: boo
         right: cw - pad,
         bottom: ch - 40,
     };
+
+    // 左下角导出目录选择器：主框 + 上拉的历史路径面板
+    let dir_top = ch - 38;
+    let dir_bottom = ch - 10;
+    l.dir_box = RECT {
+        left: DIR_BOX_LEFT,
+        top: dir_top,
+        right: DIR_BOX_LEFT + DIR_BOX_W,
+        bottom: dir_bottom,
+    };
+    l.dir_menu_open = dir_menu_open;
+    if dir_menu_open {
+        let rows = n_recent_dirs + 1;
+        let panel_h = DIR_PANEL_PAD * 2
+            + rows as i32 * DIR_ROW_H
+            + (rows as i32 - 1).max(0) * DIR_ROW_GAP;
+        let panel_bottom = dir_top - 6;
+        let panel_top = (panel_bottom - panel_h).max(8);
+        l.dir_panel = RECT {
+            left: DIR_BOX_LEFT,
+            top: panel_top,
+            right: DIR_BOX_LEFT + DIR_BOX_W,
+            bottom: panel_bottom,
+        };
+        let mut y = panel_top + DIR_PANEL_PAD;
+        for _ in 0..n_recent_dirs {
+            let row = RECT {
+                left: l.dir_panel.left + 6,
+                top: y,
+                right: l.dir_panel.right - 6,
+                bottom: y + DIR_ROW_H,
+            };
+            let del = RECT {
+                left: row.right - 4 - DIR_DELETE_W,
+                top: y + (DIR_ROW_H - DIR_DELETE_H) / 2,
+                right: row.right - 4,
+                bottom: y + (DIR_ROW_H + DIR_DELETE_H) / 2,
+            };
+            l.dir_rows.push(row);
+            l.dir_deletes.push(del);
+            y += DIR_ROW_H + DIR_ROW_GAP;
+        }
+        l.dir_pick = RECT {
+            left: l.dir_panel.left + 6,
+            top: y,
+            right: l.dir_panel.right - 6,
+            bottom: y + DIR_ROW_H,
+        };
+    }
 
     // 右侧纵向滚动条轨道（仅在内容溢出时绘制 / 可交互）
     const SB_W: i32 = 12;
@@ -1246,7 +1479,15 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         let n = app.frames.len();
-        app.layout = compute_layout(cw, ch, n, app.scroll, app.combo_open);
+        app.layout = compute_layout(
+            cw,
+            ch,
+            n,
+            app.scroll,
+            app.combo_open,
+            app.dir_menu_open,
+            app.recent_dirs.len(),
+        );
         let l = &app.layout;
 
         // ---- 上传区（白底大卡片 + 细灰虚线边框，悬停/拖入时淡蓝底 + 蓝色虚线 + 蓝色图标）
@@ -1573,22 +1814,138 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
 
-        // ---- 底部状态行
-        let pr = RECT {
+        // ---- 左下角导出目录选择器（可自选 / 历史下拉 / 悬停显示完整路径）
+        let dir_box = l.dir_box;
+        let label_rect = RECT {
             left: 24,
-            top: ch - 38,
-            right: cw - 24,
-            bottom: ch - 12,
+            top: dir_box.top,
+            right: dir_box.left - 8,
+            bottom: dir_box.bottom,
         };
-        text(
+        text(mdc, app.f_small, "导出目录：", &label_rect, C_MUTED, false, true);
+
+        let box_active = app.hover_dir_box || app.dir_menu_open;
+        round_fill(mdc, &dir_box, R_BTN, C_CARD);
+        round_stroke(
             mdc,
-            app.f_small,
-            &format!("导出目录：{}", app.out_dir.display()),
-            &pr,
-            C_MUTED,
+            &dir_box,
+            R_BTN,
+            if box_active { C_BLUE } else { C_LINE },
+            1,
             false,
-            true,
         );
+        let out_text = app.out_dir.display().to_string();
+        let out_shown = ellipsize_path(mdc, app.f_small, &out_text, DIR_PATH_W);
+        let path_rect = RECT {
+            left: dir_box.left + 10,
+            top: dir_box.top,
+            right: dir_box.left + 10 + DIR_PATH_W,
+            bottom: dir_box.bottom,
+        };
+        text(mdc, app.f_small, &out_shown, &path_rect, C_TEXT, false, true);
+        let chev_color = if box_active { C_BLUE } else { C_MUTED };
+        chevron(
+            mdc,
+            dir_box.right - 22,
+            (dir_box.top + dir_box.bottom) / 2,
+            4,
+            chev_color,
+            app.dir_menu_open,
+        );
+
+        if app.dir_menu_open {
+            let panel = l.dir_panel;
+            let shadow = RECT {
+                left: panel.left,
+                top: panel.top + 3,
+                right: panel.right,
+                bottom: panel.bottom + 3,
+            };
+            round_fill(mdc, &shadow, R_BTN, C_LINE_SOFT);
+            round_fill(mdc, &panel, R_BTN, C_CARD);
+            round_stroke(mdc, &panel, R_BTN, C_LINE, 1, false);
+
+            for i in 0..l.dir_rows.len() {
+                let row = l.dir_rows[i];
+                let path_hover = app.hover_dir_item == Some(i);
+                let del_hover = app.hover_dir_delete == Some(i);
+                if path_hover || del_hover {
+                    round_fill(mdc, &row, 6, C_BLUE_BG);
+                }
+                let full = app
+                    .recent_dirs
+                    .get(i)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let shown = ellipsize_path(mdc, app.f_small, &full, DIR_PATH_W);
+                let tr = RECT {
+                    left: row.left + 8,
+                    top: row.top,
+                    right: row.left + 8 + DIR_PATH_W,
+                    bottom: row.bottom,
+                };
+                text(mdc, app.f_small, &shown, &tr, C_TEXT, false, true);
+                let d = l.dir_deletes[i];
+                round_fill(mdc, &d, 6, if del_hover { C_RED } else { C_PILL });
+                text(
+                    mdc,
+                    app.f_small,
+                    "✕",
+                    &d,
+                    if del_hover { C_CARD } else { C_MUTED },
+                    true,
+                    true,
+                );
+            }
+
+            if app.hover_dir_pick {
+                round_fill(mdc, &l.dir_pick, 6, C_BLUE_BG);
+            }
+            let mut pick_r = l.dir_pick;
+            pick_r.left += 8;
+            text(
+                mdc,
+                app.f_small,
+                "选择文件夹…",
+                &pick_r,
+                if app.hover_dir_pick { C_BLUE } else { C_TEXT },
+                false,
+                true,
+            );
+        }
+
+        // 悬停路径时在气泡里显示完整路径（悬停删除按钮时不显示）
+        let tip: Option<String> = if app.hover_dir_delete.is_some() {
+            None
+        } else if let Some(i) = app.hover_dir_item {
+            app.recent_dirs.get(i).map(|p| p.display().to_string())
+        } else if app.hover_dir_box {
+            Some(app.out_dir.display().to_string())
+        } else {
+            None
+        };
+        if let Some(full) = tip {
+            let max_w = (cw - 32).max(160);
+            let tw = (text_width(mdc, app.f_small, &full) + 24).min(max_w);
+            let anchor_top = if app.dir_menu_open {
+                l.dir_panel.top
+            } else {
+                l.dir_box.top
+            };
+            let ty = (anchor_top - 34).max(8);
+            let tx = l.dir_box.left.clamp(8, (cw - tw - 8).max(8));
+            let tip_rect = RECT {
+                left: tx,
+                top: ty,
+                right: tx + tw,
+                bottom: ty + 28,
+            };
+            round_fill(mdc, &tip_rect, 8, C_DARK);
+            let mut tr = tip_rect;
+            tr.left += 12;
+            tr.right -= 12;
+            text(mdc, app.f_small, &full, &tr, C_CARD, false, true);
+        }
 
         // ---- 气泡提示
         if let Some((msg, ok)) = app.bubble_view() {
@@ -1713,6 +2070,27 @@ fn fmt_size(b: u64) -> String {
 // ---------------------------------------------------------------- 输入
 
 fn hit_action(l: &Layout, x: i32, y: i32) -> Action {
+    if l.dir_menu_open {
+        for (i, d) in l.dir_deletes.iter().enumerate() {
+            if hit(d, x, y) {
+                return Action::DirDelete(i);
+            }
+        }
+        for (i, r) in l.dir_rows.iter().enumerate() {
+            if hit(r, x, y) {
+                return Action::DirPick(i);
+            }
+        }
+        if hit(&l.dir_pick, x, y) {
+            return Action::DirBrowse;
+        }
+        if hit(&l.dir_panel, x, y) {
+            return Action::None;
+        }
+    }
+    if hit(&l.dir_box, x, y) {
+        return Action::DirBox;
+    }
     if !l.combo_items.is_empty() {
         for (i, r) in l.combo_items.iter().enumerate() {
             if hit(r, x, y) {
@@ -1757,7 +2135,15 @@ unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
 unsafe fn on_scrollbar_down(hwnd: HWND, x: i32, y: i32) -> bool {
     let (cw, ch) = client_size(hwnd);
     let mut app = app().lock().unwrap();
-    let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
+    let l = compute_layout(
+        cw,
+        ch,
+        app.frames.len(),
+        app.scroll,
+        app.combo_open,
+        app.dir_menu_open,
+        app.recent_dirs.len(),
+    );
     if !l.has_scroll || !hit(&l.scrollbar, x, y) {
         return false;
     }
@@ -1792,6 +2178,17 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         if app.combo_open && !matches!(action, Action::ComboPick(_) | Action::Combo) {
             app.combo_open = false;
         }
+        if app.dir_menu_open
+            && !matches!(
+                action,
+                Action::DirPick(_) | Action::DirDelete(_) | Action::DirBrowse | Action::DirBox
+            )
+        {
+            app.dir_menu_open = false;
+            app.hover_dir_item = None;
+            app.hover_dir_delete = None;
+            app.hover_dir_pick = false;
+        }
 
         match action {
             Action::Zone => {}
@@ -1819,10 +2216,48 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 app.frames.iter_mut().for_each(|f| f.sel = false);
                 app.selected_count = 0;
             }
-            Action::Combo => app.combo_open = !app.combo_open,
+            Action::Combo => {
+                app.combo_open = !app.combo_open;
+                app.dir_menu_open = false;
+                app.hover_dir_item = None;
+                app.hover_dir_delete = None;
+                app.hover_dir_pick = false;
+            }
             Action::ComboPick(i) => {
                 app.fmt = ExportFormat::ALL[i];
                 app.combo_open = false;
+            }
+            Action::DirBox => {
+                app.dir_menu_open = !app.dir_menu_open;
+                app.combo_open = false;
+                app.hover_dir_item = None;
+                app.hover_dir_delete = None;
+                app.hover_dir_pick = false;
+            }
+            Action::DirPick(i) => {
+                if let Some(dir) = app.recent_dirs.get(i).cloned() {
+                    app.remember_dir(dir);
+                }
+                app.dir_menu_open = false;
+                app.hover_dir_item = None;
+                app.hover_dir_delete = None;
+                app.hover_dir_pick = false;
+            }
+            Action::DirDelete(i) => {
+                if i < app.recent_dirs.len() {
+                    app.recent_dirs.remove(i);
+                    save_prefs(&app.out_dir, &app.recent_dirs);
+                }
+                // 下拉保持打开，方便继续管理；悬停状态清零以免索引失效
+                app.hover_dir_item = None;
+                app.hover_dir_delete = None;
+                app.hover_dir_pick = false;
+            }
+            Action::DirBrowse => {
+                app.dir_menu_open = false;
+                app.hover_dir_item = None;
+                app.hover_dir_delete = None;
+                app.hover_dir_pick = false;
             }
             Action::Download => {
                 app.busy = true;
@@ -1844,6 +2279,14 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             let files = pick_files(hwnd);
             if !files.is_empty() {
                 on_files_received(hwnd, files);
+            }
+        }
+        Action::DirBrowse => {
+            // 目录选择对话框也必须在 UI 线程弹出
+            if let Some(dir) = pick_folder(hwnd) {
+                let mut app = app().lock().unwrap();
+                app.remember_dir(dir);
+                app.dir_menu_open = false;
             }
         }
         Action::Download => {
@@ -1893,7 +2336,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut changed = false;
             {
                 let mut app = app().lock().unwrap();
-                let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
+                let l = compute_layout(
+                    cw,
+                    ch,
+                    app.frames.len(),
+                    app.scroll,
+                    app.combo_open,
+                    app.dir_menu_open,
+                    app.recent_dirs.len(),
+                );
+
+                if !app.mouse_tracked {
+                    let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                    tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    if TrackMouseEvent(&mut tme) != 0 {
+                        app.mouse_tracked = true;
+                    }
+                }
 
                 // 拖拽滑块：按滑块在轨道上的位移比例换算滚动位置
                 if app.drag_scroll {
@@ -1928,6 +2389,89 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.hover_card = card;
                     changed = true;
                 }
+
+                // 导出目录选择器的悬停状态
+                let mut h_dir_box = hit(&l.dir_box, x, y);
+                let mut h_dir_item = None;
+                let mut h_dir_delete = None;
+                let mut h_dir_pick = false;
+                if app.dir_menu_open {
+                    if let Some((i, _)) = l
+                        .dir_deletes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| hit(r, x, y))
+                    {
+                        h_dir_delete = Some(i);
+                    } else if let Some((i, _)) = l
+                        .dir_rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| hit(r, x, y))
+                    {
+                        h_dir_item = Some(i);
+                    } else {
+                        h_dir_pick = hit(&l.dir_pick, x, y);
+                    }
+                    if h_dir_delete.is_some() || h_dir_item.is_some() || h_dir_pick {
+                        h_dir_box = false;
+                    }
+                }
+                if h_dir_box != app.hover_dir_box {
+                    app.hover_dir_box = h_dir_box;
+                    changed = true;
+                }
+                if h_dir_item != app.hover_dir_item {
+                    app.hover_dir_item = h_dir_item;
+                    changed = true;
+                }
+                if h_dir_delete != app.hover_dir_delete {
+                    app.hover_dir_delete = h_dir_delete;
+                    changed = true;
+                }
+                if h_dir_pick != app.hover_dir_pick {
+                    app.hover_dir_pick = h_dir_pick;
+                    changed = true;
+                }
+            }
+            if changed {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let mut changed = false;
+            {
+                let mut app = app().lock().unwrap();
+                app.mouse_tracked = false;
+                if app.hover_zone {
+                    app.hover_zone = false;
+                    changed = true;
+                }
+                if app.hover_thumb {
+                    app.hover_thumb = false;
+                    changed = true;
+                }
+                if app.hover_card.is_some() {
+                    app.hover_card = None;
+                    changed = true;
+                }
+                if app.hover_dir_box {
+                    app.hover_dir_box = false;
+                    changed = true;
+                }
+                if app.hover_dir_item.is_some() {
+                    app.hover_dir_item = None;
+                    changed = true;
+                }
+                if app.hover_dir_delete.is_some() {
+                    app.hover_dir_delete = None;
+                    changed = true;
+                }
+                if app.hover_dir_pick {
+                    app.hover_dir_pick = false;
+                    changed = true;
+                }
             }
             if changed {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1942,7 +2486,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             {
                 let mut app = app().lock().unwrap();
                 let (cw, ch) = client_size(hwnd);
-                let l = compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open);
+                let l = compute_layout(
+                    cw,
+                    ch,
+                    app.frames.len(),
+                    app.scroll,
+                    app.combo_open,
+                    app.dir_menu_open,
+                    app.recent_dirs.len(),
+                );
                 let next = (app.scroll - steps * 48).clamp(0, l.scroll_max);
                 if next != app.scroll {
                     app.scroll = next;
@@ -1991,10 +2543,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_KEYDOWN => {
-            // Ctrl+V 粘贴剪贴板里的图片
-            if wp as u16 == VK_V
-                && GetKeyState(VK_CONTROL as i32) < 0
-            {
+            let key = wp as u16;
+            if key == VK_ESCAPE {
+                let changed = {
+                    let mut app = app().lock().unwrap();
+                    let was = app.dir_menu_open || app.combo_open;
+                    app.dir_menu_open = false;
+                    app.combo_open = false;
+                    app.hover_dir_item = None;
+                    app.hover_dir_delete = None;
+                    app.hover_dir_pick = false;
+                    was
+                };
+                if changed {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            } else if key == VK_V && GetKeyState(VK_CONTROL as i32) < 0 {
+                // Ctrl+V 粘贴剪贴板里的图片
                 on_paste(hwnd);
                 0
             } else {
@@ -2242,5 +2808,83 @@ mod tests {
             })
             .collect();
         assert_eq!(vis, expected);
+    }
+
+    #[test]
+    fn recent_dirs_dedup_and_limit() {
+        let mut recent = Vec::new();
+        for i in 0..7 {
+            push_recent(&mut recent, PathBuf::from(format!("C:/dir{i}")));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_DIRS);
+        assert_eq!(recent[0], PathBuf::from("C:/dir6"));
+        assert_eq!(recent[4], PathBuf::from("C:/dir2"));
+        push_recent(&mut recent, PathBuf::from("C:/dir3"));
+        assert_eq!(recent.len(), MAX_RECENT_DIRS);
+        assert_eq!(recent[0], PathBuf::from("C:/dir3"));
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|p| p.as_path() == Path::new("C:/dir3"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn parse_prefs_keeps_current_and_limits_recent() {
+        let content = "C:/current\nC:/a\nC:/b\nC:/a\nC:/c\nC:/d\nC:/e\nC:/f\n\n";
+        let (cur, recent) = parse_prefs(content, PathBuf::from("C:/default"));
+        assert_eq!(cur, PathBuf::from("C:/current"));
+        assert_eq!(
+            recent,
+            vec![
+                PathBuf::from("C:/a"),
+                PathBuf::from("C:/b"),
+                PathBuf::from("C:/c"),
+                PathBuf::from("C:/d"),
+                PathBuf::from("C:/e"),
+            ]
+        );
+        let (cur2, recent2) = parse_prefs("", PathBuf::from("C:/default"));
+        assert_eq!(cur2, PathBuf::from("C:/default"));
+        assert!(recent2.is_empty());
+    }
+
+    #[test]
+    fn dir_dropdown_layout_keeps_path_width_uniform() {
+        let l = compute_layout(1240, 940, 3, 0, false, true, MAX_RECENT_DIRS);
+        assert!(l.dir_menu_open);
+        assert_eq!(l.dir_rows.len(), MAX_RECENT_DIRS);
+        assert_eq!(l.dir_deletes.len(), MAX_RECENT_DIRS);
+        for (row, del) in l.dir_rows.iter().zip(l.dir_deletes.iter()) {
+            // 下拉行路径文字宽度与主框统一，右侧留出 6px 间隙给删除按钮
+            assert_eq!(row.left + 8 + DIR_PATH_W, del.left - 6);
+            assert!(hit(
+                row,
+                row.left + 8 + DIR_PATH_W / 2,
+                (row.top + row.bottom) / 2
+            ));
+        }
+        // 主框内路径文本宽度与下拉行一致，右侧保留箭头空间
+        assert!(l.dir_box.right - (l.dir_box.left + 10 + DIR_PATH_W) >= 30);
+        // 面板在主框上方，最后一行是“选择文件夹…”
+        assert!(l.dir_panel.bottom < l.dir_box.top);
+        assert!(l.dir_rows.last().unwrap().bottom < l.dir_pick.top);
+        assert_eq!(l.dir_pick.bottom, l.dir_panel.bottom - DIR_PANEL_PAD);
+
+        // 命中：删除按钮优先于整行；主框与“选择文件夹…”各自独立
+        let x_del = (l.dir_deletes[0].left + l.dir_deletes[0].right) / 2;
+        let y_del = (l.dir_deletes[0].top + l.dir_deletes[0].bottom) / 2;
+        assert_eq!(hit_action(&l, x_del, y_del), Action::DirDelete(0));
+        let x_row = l.dir_rows[0].left + 20;
+        let y_row = (l.dir_rows[0].top + l.dir_rows[0].bottom) / 2;
+        assert_eq!(hit_action(&l, x_row, y_row), Action::DirPick(0));
+        let x_pick = (l.dir_pick.left + l.dir_pick.right) / 2;
+        let y_pick = (l.dir_pick.top + l.dir_pick.bottom) / 2;
+        assert_eq!(hit_action(&l, x_pick, y_pick), Action::DirBrowse);
+        let x_box = (l.dir_box.left + l.dir_box.right) / 2;
+        let y_box = (l.dir_box.top + l.dir_box.bottom) / 2;
+        assert_eq!(hit_action(&l, x_box, y_box), Action::DirBox);
     }
 }
