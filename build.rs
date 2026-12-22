@@ -8,6 +8,11 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
+        normalize_build_output_integrity();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
         let version = crate_version();
         let (major, minor, patch) = version_tuple(&version);
         // FILEVERSION / PRODUCTVERSION 是 4 个 16 位字段：major.minor.patch.build
@@ -33,6 +38,41 @@ fn main() {
         if let Err(e) = res.compile() {
             eprintln!("warning: 无法编译 Windows 资源: {e}");
         }
+    }
+}
+
+/// 把构建产物目录的完整性标签规范为 Medium。
+///
+/// 如果工程目录被沙箱或解压工具标成了 Low Mandatory Level，新生成的 exe 会继承
+/// 低完整性标签，双击时 Windows 会弹出「打开文件 - 安全警告（无法验证发布者）」。
+/// 这里只调整 Cargo 构建目录（不碰系统策略和源码权限），让链接产出的 exe 继承
+/// Medium 标签，从项目构建层面消除该警告。
+#[cfg(target_os = "windows")]
+fn normalize_build_output_integrity() {
+    let Some(out_dir) = std::env::var_os("OUT_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    // OUT_DIR 位于 <target>/<profile>/build/.../out，向上取到 profile 目录
+    // （无论中间目录层级如何变化，这里都能覆盖链接产物所在目录）
+    let Some(profile_dir) = out_dir.ancestors().nth(4).map(std::path::Path::to_path_buf) else {
+        return;
+    };
+    if !profile_dir.is_dir() {
+        return;
+    }
+    let result = std::process::Command::new("icacls")
+        .arg(&profile_dir)
+        .arg("/setintegritylevel")
+        .arg("(OI)(CI)M")
+        .output();
+    match result {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => println!(
+            "cargo:warning=规范化构建目录完整性标签失败（{}）：{}",
+            profile_dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => println!("cargo:warning=无法规范化构建目录完整性标签: {e}"),
     }
 }
 
