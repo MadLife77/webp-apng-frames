@@ -5,7 +5,7 @@
 //! 作为库模块存在，`src/main.rs` 决定是走图形界面还是命令行，
 //! 最终只产出一个 exe。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,18 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::GdiPlus::{
+    CompositingModeSourceOver, CompositingQualityHighQuality, CombineModeReplace, DashCapFlat,
+    DashCapRound, DashStyleDash, FillModeAlternate, GdipAddPathArc, GdipAddPathLine,
+    GdipAddPathRectangle, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
+    GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+    GdipDrawLine, GdipDrawPath, GdipFillEllipseI, GdipFillPath, GdipFillRectangleI, GdipResetClip,
+    GdipSetClipRectI, GdipSetCompositingMode, GdipSetCompositingQuality, GdipSetPenDashStyle,
+    GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
+    GdiplusStartup, GdiplusStartupInput, GdiplusStartupOutput, GpBrush, GpGraphics, GpPath, GpPen,
+    GpSolidFill, LineCapRound, LineJoinRound, PixelOffsetModeHighQuality, SmoothingModeAntiAlias,
+    UnitPixel,
+};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -55,12 +67,45 @@ const C_TEXT: u32 = rgb(94, 94, 98); // 正文 #5e5e62
 const C_MUTED: u32 = rgb(134, 134, 139); // 次要 #86868b
 const C_BLUE: u32 = rgb(0, 113, 227); // 强调（Apple 系统蓝 #0071e3）
 const C_BLUE_BG: u32 = rgb(245, 249, 255); // 悬停底
+const C_CARD_HOVER: u32 = rgb(240, 243, 248); // 白色按钮/输入框悬停加深底
 const C_RED: u32 = rgb(244, 49, 70); // 仅用于失败气泡
 const C_DARK: u32 = rgb(29, 29, 31); // 成功气泡深底
 const C_PILL: u32 = rgb(242, 245, 249); // 胶囊底（Ctrl+V 键帽）
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// 两个 COLORREF 之间做线性插值（t=0 取 a，t=1 取 b）。
+fn mix_color(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u32, y: u32| -> u32 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u32
+    };
+    ch(a & 0xFF, b & 0xFF)
+        | (ch((a >> 8) & 0xFF, (b >> 8) & 0xFF) << 8)
+        | (ch((a >> 16) & 0xFF, (b >> 16) & 0xFF) << 16)
+}
+
+/// 颜色整体变暗/变亮：factor < 1 为加深，> 1 为提亮。
+fn shade_color(c: u32, factor: f32) -> u32 {
+    let ch = |v: u32| (v as f32 * factor).round().clamp(0.0, 255.0) as u32;
+    ch(c & 0xFF) | (ch((c >> 8) & 0xFF) << 8) | (ch((c >> 16) & 0xFF) << 16)
+}
+
+/// COLORREF (0x00BBGGRR) -> GDI+ ARGB (0xAARRGGBB)。
+fn to_argb(c: u32, alpha: u8) -> u32 {
+    ((alpha as u32) << 24)
+        | ((c & 0xFF) << 16)
+        | (c & 0xFF00)
+        | ((c >> 16) & 0xFF)
+}
+
+/// 悬停渐入的 ease-out 曲线，让颜色过渡更自然。
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
 // 圆角统一：卡片 10 / 上传区 12 / 按钮 8 / 胶囊 8（GDI 圆角无抗锯齿，半径取小以减轻阶梯感）
@@ -238,10 +283,12 @@ struct App {
     /// 最近一次导入中失败的文件及其具体原因
     load_errors: Vec<String>,
     combo_open: bool,
-    hover_zone: bool,
+    /// 当前鼠标悬停的控件（用于按钮颜色加深与过渡动画）
+    hover_action: Action,
+    /// 悬停颜色渐入进度 0..=1
+    hover_t: f32,
     /// 鼠标正拖着文件悬停在窗口上（用于高亮上传区）
     drag_over: bool,
-    hover_card: Option<usize>,
     scroll: i32,
     /// 滚动条拖拽状态
     drag_scroll: bool,
@@ -290,9 +337,9 @@ impl App {
             bubble: None,
             load_errors: Vec::new(),
             combo_open: false,
-            hover_zone: false,
+            hover_action: Action::None,
+            hover_t: 0.0,
             drag_over: false,
-            hover_card: None,
             scroll: 0,
             drag_scroll: false,
             drag_start_y: 0,
@@ -431,6 +478,8 @@ fn app() -> &'static Mutex<App> {
 /// 后台任务完成后回贴给 UI 线程的自定义消息
 const WM_APP_LOAD_DONE: u32 = WM_APP + 1;
 const WM_APP_EXPORT_DONE: u32 = WM_APP + 2;
+/// 悬停颜色过渡动画定时器
+const TIMER_HOVER: usize = 3;
 
 /// 后台任务的「世代号」。
 ///
@@ -554,43 +603,270 @@ fn cached_pen(style: i32, width: i32, color: u32) -> Option<HGDIOBJ> {
     })
 }
 
-/// 实心圆角矩形。
-///
-/// 画刷从线程缓存借用、NULL_PEN 是库存对象，选入顺序由 RAII 守卫逆序还原。
-unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, color: u32) {
-    let Some(brush) = cached_brush(color) else {
-        return;
+// ---------------------------------------------------------------- GDI+ 抗锯齿绘制
+
+static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
+
+fn ensure_gdiplus() -> bool {
+    if GDIPLUS_TOKEN.get().is_some() {
+        return true;
+    }
+    let mut token = 0usize;
+    let input = GdiplusStartupInput {
+        GdiplusVersion: 1,
+        DebugEventCallback: 0,
+        SuppressBackgroundThread: 0,
+        SuppressExternalCodecs: 0,
     };
-    let nb = gdi::null_pen();
-    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, brush) else {
-        return;
-    };
-    let Ok(_pen) = gdi::Selected::new_borrowed(hdc, nb) else {
-        return;
-    };
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    let mut output: GdiplusStartupOutput = unsafe { std::mem::zeroed() };
+    let status = unsafe { GdiplusStartup(&mut token, &input, &mut output) };
+    if status == 0 {
+        let _ = GDIPLUS_TOKEN.set(token);
+        true
+    } else {
+        false
+    }
 }
 
-/// 圆角矩形描边。
-///
-/// 画笔从线程缓存借用、NULL_BRUSH 是库存对象，两者都选入 DC；
-/// 守卫按逆序还原：先还原画笔，再还原画刷。
-unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: i32, dashed: bool) {
-    let Some(pen) = cached_pen(if dashed { PS_DASH } else { PS_SOLID }, width, color) else {
+thread_local! {
+    static ACTIVE_GFX: Cell<*mut GpGraphics> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// 一次 `WM_PAINT` 期间的 GDI+ 图形上下文（线程内生效），退出时自动释放。
+struct GfxGuard {
+    g: *mut GpGraphics,
+}
+
+impl GfxGuard {
+    unsafe fn new(hdc: HDC) -> Option<Self> {
+        if !ensure_gdiplus() {
+            return None;
+        }
+        let mut g: *mut GpGraphics = std::ptr::null_mut();
+        if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
+            return None;
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+        GdipSetCompositingMode(g, CompositingModeSourceOver);
+        GdipSetCompositingQuality(g, CompositingQualityHighQuality);
+        ACTIVE_GFX.with(|c| c.set(g));
+        Some(Self { g })
+    }
+}
+
+impl Drop for GfxGuard {
+    fn drop(&mut self) {
+        ACTIVE_GFX.with(|c| c.set(std::ptr::null_mut()));
+        unsafe {
+            GdipDeleteGraphics(self.g);
+        }
+    }
+}
+
+fn active_gfx() -> Option<*mut GpGraphics> {
+    ACTIVE_GFX.with(|c| {
+        let p = c.get();
+        if p.is_null() {
+            None
+        } else {
+            Some(p)
+        }
+    })
+}
+
+/// 创建圆角矩形路径（浮点坐标，便于 0.5px 内缩描边保持边缘锐利）。
+unsafe fn round_path_f(x: f32, y: f32, w: f32, h: f32, radius: f32) -> *mut GpPath {
+    if w <= 0.0 || h <= 0.0 {
+        return std::ptr::null_mut();
+    }
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) != 0 {
+        return std::ptr::null_mut();
+    }
+    let rad = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+    if rad < 0.5 {
+        GdipAddPathRectangle(path, x, y, w, h);
+        return path;
+    }
+    let d = rad * 2.0;
+    // 顺时针四段圆弧 + 直线闭合
+    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    GdipAddPathLine(path, x + rad, y, x + w - rad, y);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathLine(path, x + w, y + rad, x + w, y + h - rad);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    GdipAddPathLine(path, x + w - rad, y + h, x + rad, y + h);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    GdipAddPathLine(path, x, y + h - rad, x, y + rad);
+    GdipClosePathFigure(path);
+    path
+}
+
+unsafe fn round_path_rect(r: &RECT, radius: f32) -> *mut GpPath {
+    round_path_f(
+        r.left as f32,
+        r.top as f32,
+        (r.right - r.left) as f32,
+        (r.bottom - r.top) as f32,
+        radius,
+    )
+}
+
+/// 带透明度的圆角矩形填充（用于投影/浅色叠层）。
+unsafe fn round_fill_alpha(hdc: HDC, r: &RECT, radius: i32, color: u32, alpha: u8) {
+    if alpha == 0 {
         return;
-    };
-    let nb = gdi::null_brush();
-    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, nb) else {
+    }
+    if let Some(g) = active_gfx() {
+        let path = round_path_rect(r, radius as f32);
+        if path.is_null() {
+            return;
+        }
+        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(to_argb(color, alpha), &mut brush) == 0 {
+            GdipFillPath(g, brush as *mut GpBrush, path);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+        GdipDeletePath(path);
         return;
-    };
-    let Ok(_pen) = gdi::Selected::new_borrowed(hdc, pen) else {
+    }
+    if alpha < 250 {
         return;
+    }
+    if let Some(brush) = cached_brush(color) {
+        let nb = gdi::null_pen();
+        if let Ok(_b) = gdi::Selected::new_borrowed(hdc, brush) {
+            if let Ok(_p) = gdi::Selected::new_borrowed(hdc, nb) {
+                RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+            }
+        }
+    }
+}
+
+/// 实心圆角矩形（GDI+ 抗锯齿；失败时退回 GDI）。
+unsafe fn round_fill(hdc: HDC, r: &RECT, radius: i32, color: u32) {
+    round_fill_alpha(hdc, r, radius, color, 255);
+}
+
+/// 圆角矩形描边（GDI+ 抗锯齿；描边内缩一半线宽，1px 边线更锐利）。
+unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: f32, dashed: bool) {
+    if let Some(g) = active_gfx() {
+        let w = width.max(0.6);
+        let mut pen: *mut GpPen = std::ptr::null_mut();
+        if GdipCreatePen1(to_argb(color, 255), w, UnitPixel, &mut pen) != 0 {
+            return;
+        }
+        if dashed {
+            GdipSetPenDashStyle(pen, DashStyleDash);
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
+        } else {
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+        }
+        GdipSetPenLineJoin(pen, LineJoinRound);
+        let inset = w / 2.0;
+        let path = round_path_f(
+            r.left as f32 + inset,
+            r.top as f32 + inset,
+            (r.right - r.left) as f32 - w,
+            (r.bottom - r.top) as f32 - w,
+            (radius as f32 - inset).max(0.0),
+        );
+        if !path.is_null() {
+            GdipDrawPath(g, pen, path);
+            GdipDeletePath(path);
+        }
+        GdipDeletePen(pen);
+        return;
+    }
+    let px_w = width.round().max(1.0) as i32;
+    if let Some(pen) = cached_pen(if dashed { PS_DASH } else { PS_SOLID }, px_w, color) {
+        let nb = gdi::null_brush();
+        if let Ok(_b) = gdi::Selected::new_borrowed(hdc, nb) {
+            if let Ok(_p) = gdi::Selected::new_borrowed(hdc, pen) {
+                RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+            }
+        }
+    }
+}
+
+/// 1px 级矩形填充（GDI+ 抗锯齿画刷，用于分隔线等）。
+unsafe fn fill_rect_alpha(_hdc: HDC, r: &RECT, color: u32, alpha: u8) {
+    if let Some(g) = active_gfx() {
+        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(to_argb(color, alpha), &mut brush) == 0 {
+            GdipFillRectangleI(
+                g,
+                brush as *mut GpBrush,
+                r.left,
+                r.top,
+                (r.right - r.left).max(0),
+                (r.bottom - r.top).max(0),
+            );
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    }
+}
+
+/// 多层柔和投影：外扩越大越淡，营造轻微悬浮感。
+unsafe fn soft_shadow(hdc: HDC, r: &RECT, radius: i32, strength: f32) {
+    if strength <= 0.01 || active_gfx().is_none() {
+        return;
+    }
+    let layers: [(i32, i32, f32); 3] = [(1, 2, 0.09), (4, 5, 0.055), (8, 9, 0.03)];
+    for (spread, dy, alpha) in layers {
+        let sr = RECT {
+            left: r.left - spread,
+            top: r.top - spread + dy,
+            right: r.right + spread,
+            bottom: r.bottom + spread + dy,
+        };
+        let a = (255.0 * alpha * strength).round().clamp(0.0, 255.0) as u8;
+        round_fill_alpha(hdc, &sr, radius + spread, 0x000000, a);
+    }
+}
+
+/// 卡片单层轻投影，避免大面积多层投影拖慢重绘。
+unsafe fn card_shadow(hdc: HDC, r: &RECT, radius: i32, strength: f32) {
+    if strength <= 0.01 || active_gfx().is_none() {
+        return;
+    }
+    let sr = RECT {
+        left: r.left - 1,
+        top: r.top + 1,
+        right: r.right + 1,
+        bottom: r.bottom + 2,
     };
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    let a = (18.0 * strength).round().clamp(0.0, 255.0) as u8;
+    round_fill_alpha(hdc, &sr, radius + 1, 0x000000, a);
 }
 
 /// 下拉箭头：折线箭头，up 为真时朝上，否则朝下。
 unsafe fn chevron(hdc: HDC, cx: i32, cy: i32, half: i32, color: u32, up: bool) {
+    if let Some(g) = active_gfx() {
+        let mut pen: *mut GpPen = std::ptr::null_mut();
+        if GdipCreatePen1(to_argb(color, 255), 1.8, UnitPixel, &mut pen) == 0 {
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            let mut path: *mut GpPath = std::ptr::null_mut();
+            if GdipCreatePath(FillModeAlternate, &mut path) == 0 {
+                let x = cx as f32;
+                let y = cy as f32;
+                let h = half as f32;
+                if up {
+                    GdipAddPathLine(path, x - h, y + 2.0, x, y - h + 2.0);
+                    GdipAddPathLine(path, x, y - h + 2.0, x + h, y + 2.0);
+                } else {
+                    GdipAddPathLine(path, x - h, y - 2.0, x, y + h - 2.0);
+                    GdipAddPathLine(path, x, y + h - 2.0, x + h, y - 2.0);
+                }
+                GdipDrawPath(g, pen, path);
+                GdipDeletePath(path);
+            }
+            GdipDeletePen(pen);
+        }
+        return;
+    }
     let Some(pen) = cached_pen(PS_SOLID, 2, color) else {
         return;
     };
@@ -617,6 +893,76 @@ unsafe fn chevron(hdc: HDC, cx: i32, cy: i32, half: i32, color: u32, up: bool) {
     MoveToEx(hdc, p1.x, p1.y, std::ptr::null_mut());
     LineTo(hdc, p2.x, p2.y);
     LineTo(hdc, p3.x, p3.y);
+}
+
+/// 矢量对勾（圆头圆角，比字体符号更清晰居中）。
+unsafe fn draw_check(_hdc: HDC, r: &RECT, color: u32, width: f32) {
+    let Some(g) = active_gfx() else {
+        return;
+    };
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreatePen1(to_argb(color, 255), width, UnitPixel, &mut pen) != 0 {
+        return;
+    }
+    GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+    GdipSetPenLineJoin(pen, LineJoinRound);
+    let x = r.left as f32;
+    let y = r.top as f32;
+    let w = (r.right - r.left) as f32;
+    let h = (r.bottom - r.top) as f32;
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) == 0 {
+        GdipAddPathLine(path, x + w * 0.24, y + h * 0.52, x + w * 0.43, y + h * 0.70);
+        GdipAddPathLine(path, x + w * 0.43, y + h * 0.70, x + w * 0.77, y + h * 0.33);
+        GdipDrawPath(g, pen, path);
+        GdipDeletePath(path);
+    }
+    GdipDeletePen(pen);
+}
+
+/// 矢量叉号（删除按钮 / 失败提示）。
+unsafe fn draw_cross(_hdc: HDC, r: &RECT, color: u32, width: f32) {
+    let Some(g) = active_gfx() else {
+        return;
+    };
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreatePen1(to_argb(color, 255), width, UnitPixel, &mut pen) != 0 {
+        return;
+    }
+    GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+    let x = r.left as f32;
+    let y = r.top as f32;
+    let w = (r.right - r.left) as f32;
+    let h = (r.bottom - r.top) as f32;
+    let pad_x = w * 0.30;
+    let pad_y = h * 0.30;
+    GdipDrawLine(g, pen, x + pad_x, y + pad_y, x + w - pad_x, y + h - pad_y);
+    GdipDrawLine(g, pen, x + w - pad_x, y + pad_y, x + pad_x, y + h - pad_y);
+    GdipDeletePen(pen);
+}
+
+/// 上传区的向上箭头（矢量绘制，边缘平滑）。
+unsafe fn upload_icon(_hdc: HDC, cx: i32, cy: i32, size: f32, color: u32) {
+    let Some(g) = active_gfx() else {
+        return;
+    };
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreatePen1(to_argb(color, 255), 4.0, UnitPixel, &mut pen) != 0 {
+        return;
+    }
+    GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+    GdipSetPenLineJoin(pen, LineJoinRound);
+    let x = cx as f32;
+    let y = cy as f32;
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) == 0 {
+        GdipAddPathLine(path, x - size * 0.27, y - size * 0.08, x, y - size * 0.35);
+        GdipAddPathLine(path, x, y - size * 0.35, x + size * 0.27, y - size * 0.08);
+        GdipDrawPath(g, pen, path);
+        GdipDeletePath(path);
+    }
+    GdipDrawLine(g, pen, x, y + size * 0.42, x, y - size * 0.30);
+    GdipDeletePen(pen);
 }
 
 unsafe fn text(
@@ -1462,6 +1808,9 @@ unsafe fn paint(hwnd: HWND) {
         return;
     };
 
+    // GDI+ 抗锯齿上下文：整帧绘制结束后自动释放
+    let gfx_guard = GfxGuard::new(mdc);
+
     // 铺页面底色：FillRect 直接接受画刷句柄，不需要选入 DC
     if let Some(page) = cached_brush(C_PAGE) {
         FillRect(mdc, &rc, page as HBRUSH);
@@ -1489,30 +1838,32 @@ unsafe fn paint(hwnd: HWND) {
             app.recent_dirs.len(),
         );
         let l = &app.layout;
+        let hover_e = ease_out(app.hover_t);
+        let hv_of = |a: Action| -> f32 {
+            if app.hover_action == a {
+                hover_e
+            } else {
+                0.0
+            }
+        };
 
         // ---- 上传区（白底大卡片 + 细灰虚线边框，悬停/拖入时淡蓝底 + 蓝色虚线 + 蓝色图标）
         // 拖入文件时同样高亮，给用户明确的「可以松手」反馈
-        let zone_active = app.hover_zone || app.drag_over;
-        round_fill(mdc, &l.zone, R_ZONE, if zone_active { C_BLUE_BG } else { C_CARD });
+        let zone_hv = if app.drag_over { 1.0 } else { hv_of(Action::Zone) };
+        soft_shadow(mdc, &l.zone, R_ZONE, 0.75);
+        round_fill(mdc, &l.zone, R_ZONE, mix_color(C_CARD, C_BLUE_BG, zone_hv));
         round_stroke(
             mdc,
             &l.zone,
             R_ZONE,
-            if zone_active { C_BLUE } else { C_BORDER },
-            1,
+            mix_color(C_BORDER, C_BLUE, zone_hv),
+            1.2,
             true,
         );
 
-        let zone_color = if zone_active { C_BLUE } else { C_MUTED };
+        let zone_color = mix_color(C_MUTED, C_BLUE, zone_hv);
         let center = l.zone.left + (l.zone.right - l.zone.left) / 2;
-
-        let ic = RECT {
-            left: center - F_ICON_LG / 2,
-            top: l.zone.top + 32,
-            right: center + F_ICON_LG / 2,
-            bottom: l.zone.top + 32 + F_ICON_LG,
-        };
-        text(mdc, app.f_icon, "⬆", &ic, zone_color, true, true);
+        upload_icon(mdc, center, l.zone.top + 32 + F_ICON_LG / 2, 40.0, zone_color);
 
         let t1 = RECT {
             left: l.zone.left,
@@ -1610,20 +1961,52 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         // ---- 清空
-        button(mdc, app.f_body, &l.clear, "清空", C_CARD, C_TEXT, false);
+        button(
+            mdc,
+            app.f_body,
+            &l.clear,
+            "清空",
+            C_CARD,
+            C_TEXT,
+            false,
+            hv_of(Action::Clear),
+        );
 
         // ---- 第二行控件
-        button(mdc, app.f_body, &l.select_all, "全选", C_CARD, C_TEXT, false);
-        button(mdc, app.f_body, &l.select_none, "取消", C_CARD, C_TEXT, false);
+        button(
+            mdc,
+            app.f_body,
+            &l.select_all,
+            "全选",
+            C_CARD,
+            C_TEXT,
+            false,
+            hv_of(Action::SelectAll),
+        );
+        button(
+            mdc,
+            app.f_body,
+            &l.select_none,
+            "取消",
+            C_CARD,
+            C_TEXT,
+            false,
+            hv_of(Action::SelectNone),
+        );
 
         // 导出格式下拉
-        round_fill(mdc, &l.combo, R_BTN, C_CARD);
+        let combo_hv = hv_of(Action::Combo);
+        round_fill(mdc, &l.combo, R_BTN, mix_color(C_CARD, C_CARD_HOVER, combo_hv));
         round_stroke(
             mdc,
             &l.combo,
             R_BTN,
-            if app.combo_open { C_BLUE } else { C_LINE },
-            1,
+            if app.combo_open {
+                C_BLUE
+            } else {
+                mix_color(C_LINE, C_BORDER, combo_hv)
+            },
+            1.0,
             false,
         );
         let mut cr = l.combo;
@@ -1632,19 +2015,52 @@ unsafe fn paint(hwnd: HWND) {
         text(mdc, app.f_body, app.fmt.label(), &cr, C_TEXT, false, true);
         let acx = l.combo.right - 16;
         let acy = (l.combo.top + l.combo.bottom) / 2;
-        chevron(mdc, acx, acy, 5, C_BLUE, app.combo_open);
+        let combo_chev = if app.combo_open {
+            C_BLUE
+        } else {
+            mix_color(C_MUTED, C_BLUE, combo_hv)
+        };
+        chevron(mdc, acx, acy, 4, combo_chev, app.combo_open);
 
         let dl_label = if app.selected_count == 0 {
             "下载选中".to_string()
         } else {
             format!("下载选中 ({})", app.selected_count)
         };
-        button(mdc, app.f_body, &l.download, &dl_label, C_BLUE, C_CARD, true);
-        button(mdc, app.f_body, &l.zip, "打包全部为 ZIP", C_CARD, C_TEXT, false);
+        button(
+            mdc,
+            app.f_body,
+            &l.download,
+            &dl_label,
+            C_BLUE,
+            C_CARD,
+            true,
+            hv_of(Action::Download),
+        );
+        button(
+            mdc,
+            app.f_body,
+            &l.zip,
+            "打包全部为 ZIP",
+            C_CARD,
+            C_TEXT,
+            false,
+            hv_of(Action::Zip),
+        );
 
         // ---- 帧网格（整块裁剪到网格区域内，滚动时卡片不会溢出到上传区/工具条）
         let grid_rgn = CreateRectRgn(l.grid.left, l.grid.top, l.grid.right, l.grid.bottom);
         SelectClipRgn(mdc, grid_rgn);
+        if let Some(g) = active_gfx() {
+            GdipSetClipRectI(
+                g,
+                l.grid.left,
+                l.grid.top,
+                l.grid.right - l.grid.left,
+                l.grid.bottom - l.grid.top,
+                CombineModeReplace,
+            );
+        }
 
         if n == 0 {
             let mut r = l.grid;
@@ -1684,16 +2100,15 @@ unsafe fn paint(hwnd: HWND) {
             }
             let f = &app.frames[i];
             let sel = f.sel;
-            let hover = app.hover_card == Some(i);
+            let card_hv = hv_of(Action::Card(i));
 
-            // 卡片：白底 + 细描边，不做厚重投影
-            round_fill(mdc, card, R_CARD, C_CARD);
+            // 卡片：白底 + 柔轻投影 + 细描边；悬停时描边加深并轻微加深底色
+            card_shadow(mdc, card, R_CARD, 0.55 + 0.45 * card_hv.max(if sel { 1.0 } else { 0.0 }));
+            round_fill(mdc, card, R_CARD, if sel { C_CARD } else { mix_color(C_CARD, rgb(252, 253, 255), card_hv) });
             if sel {
-                round_stroke(mdc, card, R_CARD, C_BLUE, 1, false);
-            } else if hover {
-                round_stroke(mdc, card, R_CARD, C_BORDER, 1, false);
+                round_stroke(mdc, card, R_CARD, C_BLUE, 1.6, false);
             } else {
-                round_stroke(mdc, card, R_CARD, C_LINE, 1, false);
+                round_stroke(mdc, card, R_CARD, mix_color(C_LINE, C_BORDER, card_hv), 1.0, false);
             }
 
             let thumb_area = RECT {
@@ -1716,11 +2131,16 @@ unsafe fn paint(hwnd: HWND) {
                 bottom: card.top + 42,
             };
             if sel {
-                round_fill(mdc, &cb, 8, C_BLUE);
-                text(mdc, app.f_small, "✓", &cb, C_CARD, true, true);
+                round_fill(
+                    mdc,
+                    &cb,
+                    8,
+                    mix_color(C_BLUE, shade_color(C_BLUE, 0.82), card_hv),
+                );
+                draw_check(mdc, &cb, C_CARD, 2.2);
             } else {
-                round_fill(mdc, &cb, 8, C_CARD);
-                round_stroke(mdc, &cb, 8, if hover { C_BLUE } else { C_LINE }, 1, false);
+                round_fill(mdc, &cb, 8, mix_color(C_CARD, C_BLUE_BG, card_hv * 0.5));
+                round_stroke(mdc, &cb, 8, mix_color(C_LINE, C_BLUE, card_hv), 1.0, false);
             }
 
             // 底栏：分隔线 + 帧序号 / 时长
@@ -1730,16 +2150,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: card.right - 8,
                 bottom: card.bottom - 41,
             };
-            // 分隔线：缓存画笔 + NULL_BRUSH（库存对象），都走 RAII 逆序还原
-            if let Some(pen) = cached_pen(PS_SOLID, 1, C_LINE) {
-                let nb = gdi::null_brush();
-                if let Ok(_brush) = gdi::Selected::new_borrowed(mdc, nb) {
-                    if let Ok(_pen) = gdi::Selected::new_borrowed(mdc, pen) {
-                        MoveToEx(mdc, line.left, line.top, std::ptr::null_mut());
-                        LineTo(mdc, line.right, line.top);
-                    }
-                }
-            }
+            fill_rect_alpha(mdc, &line, C_LINE, 255);
 
             let mut fr = *card;
             fr.top = card.bottom - 38;
@@ -1764,16 +2175,16 @@ unsafe fn paint(hwnd: HWND) {
 
         // 恢复裁剪：SelectObject(NULL) 不会清除裁剪区，必须用 SelectClipRgn(NULL)
         SelectClipRgn(mdc, std::ptr::null_mut());
+        if let Some(g) = active_gfx() {
+            GdipResetClip(g);
+        }
         DeleteObject(grid_rgn);
 
         // ---- 右侧纵向滚动条（仅内容溢出时显示）
         if l.has_scroll {
             round_fill(mdc, &l.scrollbar, 6, C_LINE_SOFT);
-            let thumb_color = if app.drag_scroll || app.hover_thumb {
-                rgb(176, 183, 194)
-            } else {
-                C_BORDER
-            };
+            let thumb_active = app.drag_scroll || app.hover_thumb;
+            let thumb_color = mix_color(C_BORDER, rgb(166, 174, 188), if thumb_active { 1.0 } else { 0.0 });
             round_fill(mdc, &l.thumb, 6, thumb_color);
         }
 
@@ -1785,20 +2196,16 @@ unsafe fn paint(hwnd: HWND) {
                 right: l.combo.right,
                 bottom: l.combo_items[l.combo_items.len() - 1].bottom + 2,
             };
-            let shadow = RECT {
-                left: panel.left,
-                top: panel.top + 3,
-                right: panel.right,
-                bottom: panel.bottom + 3,
-            };
-            round_fill(mdc, &shadow, R_BTN, C_LINE_SOFT);
+            soft_shadow(mdc, &panel, R_BTN, 0.7);
             round_fill(mdc, &panel, R_BTN, C_CARD);
-            round_stroke(mdc, &panel, R_BTN, C_LINE, 1, false);
+            round_stroke(mdc, &panel, R_BTN, C_LINE, 1.0, false);
 
             for (i, r) in l.combo_items.iter().enumerate() {
                 let picked = app.fmt == ExportFormat::ALL[i];
-                if picked {
-                    round_fill(mdc, r, R_BTN, C_BLUE_BG);
+                let item_hv = hv_of(Action::ComboPick(i));
+                let bg_t = if picked { 1.0 } else { item_hv };
+                if bg_t > 0.01 {
+                    round_fill(mdc, r, 6, mix_color(C_CARD, C_BLUE_BG, bg_t));
                 }
                 let mut tr = *r;
                 tr.left += 12;
@@ -1807,7 +2214,11 @@ unsafe fn paint(hwnd: HWND) {
                     app.f_body,
                     ExportFormat::ALL[i].label(),
                     &tr,
-                    if picked { C_BLUE } else { C_TEXT },
+                    if picked {
+                        C_BLUE
+                    } else {
+                        mix_color(C_TEXT, C_BLUE, item_hv)
+                    },
                     false,
                     true,
                 );
@@ -1824,14 +2235,14 @@ unsafe fn paint(hwnd: HWND) {
         };
         text(mdc, app.f_small, "导出目录：", &label_rect, C_MUTED, false, true);
 
-        let box_active = app.hover_dir_box || app.dir_menu_open;
-        round_fill(mdc, &dir_box, R_BTN, C_CARD);
+        let box_hv = if app.dir_menu_open { 1.0 } else { hv_of(Action::DirBox) };
+        round_fill(mdc, &dir_box, R_BTN, mix_color(C_CARD, C_CARD_HOVER, box_hv));
         round_stroke(
             mdc,
             &dir_box,
             R_BTN,
-            if box_active { C_BLUE } else { C_LINE },
-            1,
+            mix_color(C_LINE, C_BLUE, box_hv),
+            1.0,
             false,
         );
         let out_text = app.out_dir.display().to_string();
@@ -1843,7 +2254,7 @@ unsafe fn paint(hwnd: HWND) {
             bottom: dir_box.bottom,
         };
         text(mdc, app.f_small, &out_shown, &path_rect, C_TEXT, false, true);
-        let chev_color = if box_active { C_BLUE } else { C_MUTED };
+        let chev_color = mix_color(C_MUTED, C_BLUE, box_hv);
         chevron(
             mdc,
             dir_box.right - 22,
@@ -1855,15 +2266,9 @@ unsafe fn paint(hwnd: HWND) {
 
         if app.dir_menu_open {
             let panel = l.dir_panel;
-            let shadow = RECT {
-                left: panel.left,
-                top: panel.top + 3,
-                right: panel.right,
-                bottom: panel.bottom + 3,
-            };
-            round_fill(mdc, &shadow, R_BTN, C_LINE_SOFT);
+            soft_shadow(mdc, &panel, R_BTN, 0.8);
             round_fill(mdc, &panel, R_BTN, C_CARD);
-            round_stroke(mdc, &panel, R_BTN, C_LINE, 1, false);
+            round_stroke(mdc, &panel, R_BTN, C_LINE, 1.0, false);
 
             for i in 0..l.dir_rows.len() {
                 let row = l.dir_rows[i];
@@ -1884,18 +2289,18 @@ unsafe fn paint(hwnd: HWND) {
                     right: row.left + 8 + DIR_PATH_W,
                     bottom: row.bottom,
                 };
-                text(mdc, app.f_small, &shown, &tr, C_TEXT, false, true);
-                let d = l.dir_deletes[i];
-                round_fill(mdc, &d, 6, if del_hover { C_RED } else { C_PILL });
                 text(
                     mdc,
                     app.f_small,
-                    "✕",
-                    &d,
-                    if del_hover { C_CARD } else { C_MUTED },
-                    true,
+                    &shown,
+                    &tr,
+                    if path_hover { C_BLUE } else { C_TEXT },
+                    false,
                     true,
                 );
+                let d = l.dir_deletes[i];
+                round_fill(mdc, &d, 6, if del_hover { C_RED } else { C_PILL });
+                draw_cross(mdc, &d, if del_hover { C_CARD } else { C_MUTED }, 1.6);
             }
 
             if app.hover_dir_pick {
@@ -1940,6 +2345,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: tx + tw,
                 bottom: ty + 28,
             };
+            soft_shadow(mdc, &tip_rect, 8, 0.55);
             round_fill(mdc, &tip_rect, 8, C_DARK);
             let mut tr = tip_rect;
             tr.left += 12;
@@ -1958,29 +2364,37 @@ unsafe fn paint(hwnd: HWND) {
                 right: bx + tw,
                 bottom: 62,
             };
+            soft_shadow(mdc, &br, 20, 0.65);
             round_fill(mdc, &br, 20, if ok { C_DARK } else { C_RED });
-            let glyph = if ok { "✓" } else { "✕" };
             let gp = RECT {
                 left: br.left + 18,
                 top: br.top + 9,
                 right: br.left + 40,
                 bottom: br.bottom - 9,
             };
-            text(mdc, app.f_body, glyph, &gp, C_CARD, true, true);
+            if ok {
+                draw_check(mdc, &gp, C_CARD, 2.3);
+            } else {
+                draw_cross(mdc, &gp, C_CARD, 2.1);
+            }
             let mut tr = br;
             tr.left += 44;
             text(mdc, app.f_body, &msg, &tr, C_CARD, false, true);
         }
     }
 
+    drop(gfx_guard);
     BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
     drop(app);
     EndPaint(hwnd, &ps);
 }
 
 
-/// 简笔「图片」图标：圆角外框 + 太阳 + 山。
+/// 简笔「图片」图标：圆角外框 + 太阳 + 山（GDI+ 抗锯齿矢量绘制）。
 unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
+    let Some(g) = active_gfx() else {
+        return;
+    };
     let half_w = size / 2;
     let half_h = size * 3 / 8;
     let frame = RECT {
@@ -1989,60 +2403,39 @@ unsafe fn picture_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: u32) {
         right: cx + half_w,
         bottom: cy + half_h,
     };
-    let Some(pen) = cached_pen(PS_SOLID, 3, color) else {
-        return;
-    };
-    let nb = gdi::null_brush();
-    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, nb) else {
-        return;
-    };
-    let Ok(_pen) = gdi::Selected::new_borrowed(hdc, pen) else {
-        return;
-    };
-    RoundRect(hdc, frame.left, frame.top, frame.right, frame.bottom, 14, 14);
+    round_stroke(hdc, &frame, 10, color, 2.4, false);
 
     // 太阳
     let sx = frame.left + size / 4;
     let sy = frame.top + size / 4;
-    let sr = size / 9;
-    round_fill(
-        hdc,
-        &RECT {
-            left: sx - sr,
-            top: sy - sr,
-            right: sx + sr,
-            bottom: sy + sr,
-        },
-        sr,
-        color,
-    );
+    let sr = (size / 9).max(2);
+    let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+    if GdipCreateSolidFill(to_argb(color, 255), &mut brush) == 0 {
+        GdipFillEllipseI(g, brush as *mut GpBrush, sx - sr, sy - sr, sr * 2, sr * 2);
+        GdipDeleteBrush(brush as *mut GpBrush);
+    }
 
     // 山
-    let Some(brush) = cached_brush(color) else {
-        return;
-    };
-    let Ok(_brush) = gdi::Selected::new_borrowed(hdc, brush) else {
-        return;
-    };
-    let up = frame.bottom - 6;
-    let pts = [
-        POINT {
-            x: frame.left + 6,
-            y: up,
-        },
-        POINT {
-            x: frame.left + size / 2 - 4,
-            y: up - size / 2 + 6,
-        },
-        POINT {
-            x: frame.right - 6,
-            y: up,
-        },
-    ];
-    Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+    let up = frame.bottom - (size / 12).max(4);
+    let p1 = ((frame.left + size / 10) as f32, up as f32);
+    let p2 = ((cx - size / 12) as f32, (up - size / 2 + size / 10) as f32);
+    let p3 = ((frame.right - size / 10) as f32, up as f32);
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) == 0 {
+        GdipAddPathLine(path, p1.0, p1.1, p2.0, p2.1);
+        GdipAddPathLine(path, p2.0, p2.1, p3.0, p3.1);
+        GdipAddPathLine(path, p3.0, p3.1, p1.0, p1.1);
+        GdipClosePathFigure(path);
+        let mut brush: *mut GpSolidFill = std::ptr::null_mut();
+        if GdipCreateSolidFill(to_argb(color, 255), &mut brush) == 0 {
+            GdipFillPath(g, brush as *mut GpBrush, path);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+        GdipDeletePath(path);
+    }
 }
 
-/// 中性按钮：白底浅描边；主按钮：纯色实底。
+/// 中性按钮：白底浅描边；主按钮：纯色实底；悬停时颜色平滑加深。
 unsafe fn button(
     hdc: HDC,
     font: *mut c_void,
@@ -2051,12 +2444,30 @@ unsafe fn button(
     bg: u32,
     fg: u32,
     solid: bool,
+    hover: f32,
 ) {
-    round_fill(hdc, r, R_BTN, bg);
-    if !solid {
-        round_stroke(hdc, r, R_BTN, C_LINE, 1, false);
+    let h = hover.clamp(0.0, 1.0);
+    if solid {
+        if h > 0.01 {
+            let sr = RECT {
+                left: r.left,
+                top: r.top + 1,
+                right: r.right,
+                bottom: r.bottom + 3,
+            };
+            round_fill_alpha(hdc, &sr, R_BTN, 0x000000, (30.0 * h) as u8);
+        }
+        let bg_now = mix_color(bg, shade_color(bg, 0.82), h);
+        round_fill(hdc, r, R_BTN, bg_now);
+        text(hdc, font, label, r, fg, true, true);
+    } else {
+        let bg_now = mix_color(bg, C_CARD_HOVER, h);
+        round_fill(hdc, r, R_BTN, bg_now);
+        let border = mix_color(C_LINE, C_BORDER, h);
+        round_stroke(hdc, r, R_BTN, border, 1.0, false);
+        let fg_now = mix_color(fg, C_TITLE, h * 0.55);
+        text(hdc, font, label, r, fg_now, true, true);
     }
-    text(hdc, font, label, r, fg, true, true);
 }
 
 fn fmt_size(b: u64) -> String {
@@ -2267,9 +2678,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 app.busy = true;
                 app.say("正在打包，请稍候…", true);
             }
-            Action::None => {
-                app.hover_card = None;
-            }
+            Action::None => {}
         }
     }
 
@@ -2371,22 +2780,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
 
-                let inside = hit(&l.zone, x, y);
-                if inside != app.hover_zone {
-                    app.hover_zone = inside;
+                // 悬停控件：驱动按钮/卡片/上传区的颜色加深与渐入动画
+                let action = hit_action(&l, x, y);
+                if action != app.hover_action {
+                    app.hover_action = action;
+                    app.hover_t = 0.0;
                     changed = true;
+                    if action == Action::None {
+                        KillTimer(hwnd, TIMER_HOVER);
+                    } else {
+                        SetTimer(hwnd, TIMER_HOVER, 15, None);
+                    }
                 }
                 // 滑块悬停高亮
                 let ht = l.has_scroll && hit(&l.thumb, x, y);
                 if ht != app.hover_thumb {
                     app.hover_thumb = ht;
-                    changed = true;
-                }
-                // 悬停在滚动条轨道上时不判定卡片悬停
-                let over_bar = l.has_scroll && hit(&l.scrollbar, x, y);
-                let card = if over_bar { None } else { l.card_index_at(x, y) };
-                if card != app.hover_card {
-                    app.hover_card = card;
                     changed = true;
                 }
 
@@ -2444,16 +2853,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             {
                 let mut app = app().lock().unwrap();
                 app.mouse_tracked = false;
-                if app.hover_zone {
-                    app.hover_zone = false;
+                if app.hover_action != Action::None {
+                    app.hover_action = Action::None;
+                    app.hover_t = 0.0;
+                    KillTimer(hwnd, TIMER_HOVER);
                     changed = true;
                 }
                 if app.hover_thumb {
                     app.hover_thumb = false;
-                    changed = true;
-                }
-                if app.hover_card.is_some() {
-                    app.hover_card = None;
                     changed = true;
                 }
                 if app.hover_dir_box {
@@ -2574,6 +2981,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !app.busy {
                     app.bubble = None;
                     KillTimer(hwnd, 2);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            } else if wp == TIMER_HOVER {
+                let done = {
+                    let mut app = app().lock().unwrap();
+                    if app.hover_action == Action::None {
+                        app.hover_t = 0.0;
+                        true
+                    } else {
+                        app.hover_t = (app.hover_t + 0.16).min(1.0);
+                        app.hover_t >= 1.0
+                    }
+                };
+                if done {
+                    KillTimer(hwnd, TIMER_HOVER);
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
