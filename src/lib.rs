@@ -9,9 +9,9 @@
 
 /// 用户可见的发行版版本号。
 ///
-/// Cargo 的 semver 必须是三段式（1.1.0），但发行版对外只叫 v1.1。
+/// Cargo 的 semver 必须是三段式（1.2.0），但发行版对外只叫 v1.2。
 /// 所有界面文字、帮助输出与文档统一用这个常量，避免各写各的。
-pub const DISPLAY_VERSION: &str = "v1.1";
+pub const DISPLAY_VERSION: &str = "v1.2";
 
 pub mod cli;
 #[cfg(windows)]
