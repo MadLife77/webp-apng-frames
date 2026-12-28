@@ -15,12 +15,12 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::{
-    CompositingModeSourceOver, CompositingQualityHighQuality, CombineModeReplace, DashCapFlat,
+    CompositingModeSourceOver, CompositingQualityHighQuality, CombineModeIntersect, CombineModeReplace, DashCapFlat,
     DashCapRound, DashStyleDash, FillModeAlternate, GdipAddPathArc, GdipAddPathLine,
     GdipAddPathRectangle, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
     GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDrawLine, GdipDrawPath, GdipFillEllipseI, GdipFillPath, GdipResetClip,
-    GdipSetClipRectI, GdipSetCompositingMode, GdipSetCompositingQuality, GdipSetPenDashStyle,
+    GdipDrawLine, GdipDrawPath, GdipFillEllipseI, GdipFillPath, GdipRestoreGraphics,
+    GdipSaveGraphics, GdipSetClipRectI, GdipSetCompositingMode, GdipSetCompositingQuality, GdipSetPenDashStyle,
     GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
     GdiplusStartup, GdiplusStartupInput, GdiplusStartupOutput, GpBrush, GpGraphics, GpPath, GpPen,
     GpSolidFill, LineCapRound, LineJoinRound, PixelOffsetModeHighQuality, SmoothingModeAntiAlias,
@@ -201,7 +201,7 @@ enum Action {
     DirBrowse,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Layout {
     zone: RECT,
     clear: RECT,
@@ -342,6 +342,8 @@ struct App {
     drag_scroll: bool,
     drag_start_y: i32,
     drag_start_scroll: i32,
+    /// 滚轮小步进累积余量（高精度触控板 delta < 120 不丢失）
+    wheel_carry: i32,
     hover_thumb: bool,
     layout: Layout,
     busy: bool,
@@ -397,6 +399,7 @@ impl App {
             drag_scroll: false,
             drag_start_y: 0,
             drag_start_scroll: 0,
+            wheel_carry: 0,
             hover_thumb: false,
             layout: Layout::default(),
             busy: false,
@@ -886,21 +889,143 @@ unsafe fn round_stroke(hdc: HDC, r: &RECT, radius: i32, color: u32, width: f32, 
     }
 }
 
-/// 柔和下投影：近似 shadow-[0_4px_12px_rgba(0,0,0,0.08)]，无外扩重阴影。
+// 预乘 alpha 九宫格柔光阴影：一次性生成 96×96 纯黑 SDF 高斯衰减模板，
+// 之后每次绘制只做九宫格 AlphaBlend（预乘像素硬件级合成），避免 GDI+ 逐像素实时半透明混合。
+const SH_SRC: i32 = 96;
+const SH_E: i32 = 24; // 卡片边缘距模板外框距离（阴影外侧衰减带宽）
+const SH_CORE_ALPHA: f32 = 15.0; // 阴影核心最大 alpha（黑度约 6%，乘 strength 后柔和）
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlendFn {
+    op: u8,
+    flags: u8,
+    const_alpha: u8,
+    alpha_fmt: u8,
+}
+
+#[link(name = "msimg32")]
+unsafe extern "system" {
+    fn AlphaBlend(
+        hdc_dest: HDC,
+        x_dest: i32,
+        y_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: HDC,
+        x_src: i32,
+        y_src: i32,
+        w_src: i32,
+        h_src: i32,
+        blend: BlendFn,
+    ) -> i32;
+}
+
+unsafe fn shadow_template_dc() -> Option<HDC> {
+    thread_local! {
+        static SHADOW_DC: std::cell::Cell<HDC> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    }
+    let cached = SHADOW_DC.with(|c| c.get());
+    if !cached.is_null() {
+        return Some(cached);
+    }
+    let screen = GetDC(std::ptr::null_mut());
+    if screen.is_null() {
+        return None;
+    }
+    let mdc = CreateCompatibleDC(screen);
+    ReleaseDC(std::ptr::null_mut(), screen);
+    if mdc.is_null() {
+        return None;
+    }
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = SH_SRC;
+    bmi.bmiHeader.biHeight = -SH_SRC; // 自顶向下
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        DeleteDC(mdc);
+        return None;
+    }
+    // 卡片圆角矩形在源坐标 [SH_E, SH_E+3, SH_SRC-SH_E, SH_SRC-SH_E+3]，圆角半径 16，阴影向下偏移 3px
+    let rad = 16.0f32;
+    let cx = SH_SRC as f32 * 0.5;
+    let cy = SH_SRC as f32 * 0.5 + 3.0;
+    let half = (SH_SRC - 2 * SH_E) as f32 * 0.5;
+    let buf = std::slice::from_raw_parts_mut(bits as *mut u8, (SH_SRC * SH_SRC * 4) as usize);
+    for y in 0..SH_SRC {
+        for x in 0..SH_SRC {
+            let px = x as f32 + 0.5 - cx;
+            let py = y as f32 + 0.5 - cy;
+            // 圆角盒 SDF：外正内负
+            let qx = px.abs() - (half - rad);
+            let qy = py.abs() - (half - rad);
+            let ox = qx.max(0.0);
+            let oy = qy.max(0.0);
+            let d = (ox * ox + oy * oy).sqrt() + qx.min(0.0).max(qy.min(0.0)) - rad;
+            let a = if d <= 0.0 {
+                SH_CORE_ALPHA
+            } else {
+                SH_CORE_ALPHA * (-(d * d) / (2.0 * 6.5 * 6.5)).exp()
+            };
+            let o = ((y * SH_SRC + x) * 4) as usize;
+            // 纯黑预乘 alpha：B=G=R=0，A=a
+            buf[o] = 0;
+            buf[o + 1] = 0;
+            buf[o + 2] = 0;
+            buf[o + 3] = a.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    SelectObject(mdc, bmp as HGDIOBJ);
+    SHADOW_DC.with(|c| c.set(mdc));
+    Some(mdc)
+}
+
+/// 柔和下投影：近似 shadow-[0_4px_12px_rgba(0,0,0,0.08)]，预乘九宫格快速合成。
 unsafe fn soft_shadow(hdc: HDC, r: &RECT, radius: i32, strength: f32) {
     if strength <= 0.01 || active_gfx().is_none() {
         return;
     }
-    let layers: [(i32, i32, f32); 3] = [(2, 4, 0.04), (4, 5, 0.03), (6, 6, 0.02)];
-    for (spread, dy, alpha) in layers {
-        let sr = RECT {
-            left: r.left - spread,
-            top: r.top - spread + dy,
-            right: r.right + spread,
-            bottom: r.bottom + spread + dy,
-        };
-        let a = (255.0 * alpha * strength).round().clamp(0.0, 255.0) as u8;
-        round_fill_alpha(hdc, &sr, radius + spread, 0x000000, a);
+    let Some(src) = shadow_template_dc() else {
+        return;
+    };
+    let _ = radius;
+    let const_alpha = (255.0 * strength.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
+    let bf = BlendFn { op: 0, flags: 0, const_alpha, alpha_fmt: 1 };
+
+    // 模板圆角盒：[24, 27, 72, 75]、R=16；源固定带 1:1 映射，不拉伸圆角与衰减带
+    let dx = [r.left - 24, r.left + 16, r.right - 16, r.right + 24];
+    let dy = [r.top - 27, r.top + 16, r.bottom - 16, r.bottom + 21];
+    let sx = [0, 40, 56, 96];
+    let sy = [0, 43, 59, 96];
+    for row in 0..3 {
+        let dw = dx[row + 1] - dx[row];
+        if dw <= 0 {
+            continue;
+        }
+        for col in 0..3 {
+            let dh = dy[col + 1] - dy[col];
+            if dh <= 0 {
+                continue;
+            }
+            AlphaBlend(
+                hdc,
+                dx[row],
+                dy[col],
+                dw,
+                dh,
+                src,
+                sx[row],
+                sy[col],
+                sx[row + 1] - sx[row],
+                sy[col + 1] - sy[col],
+                bf,
+            );
+        }
     }
 }
 
@@ -1059,6 +1184,13 @@ unsafe fn text(
 }
 
 fn text_width(hdc: HDC, font: *mut c_void, s: &str) -> i32 {
+    thread_local! {
+        static TW_CACHE: RefCell<HashMap<(usize, String), i32>> = RefCell::new(HashMap::new());
+    }
+    let key = (font as usize, s.to_string());
+    if let Some(hit) = TW_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
     unsafe {
         let w: Vec<u16> = s.encode_utf16().collect();
         if w.is_empty() {
@@ -1080,7 +1212,15 @@ fn text_width(hdc: HDC, font: *mut c_void, s: &str) -> i32 {
             &mut r,
             DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
         );
-        r.right - r.left
+        let width = r.right - r.left;
+        TW_CACHE.with(|c| {
+            let mut m = c.borrow_mut();
+            if m.len() > 1024 {
+                m.clear();
+            }
+            m.insert(key, width);
+        });
+        width
     }
 }
 
@@ -1185,12 +1325,6 @@ unsafe fn draw_bitmap(
     if bgra.is_empty() || tw == 0 || th == 0 || dw <= 0 || dh <= 0 {
         return;
     }
-    let saved = SaveDC(hdc);
-    let rgn = CreateRoundRectRgn(clip.left, clip.top, clip.right, clip.bottom, 24, 24);
-    if !rgn.is_null() {
-        ExtSelectClipRgn(hdc, rgn, RGN_AND);
-        DeleteObject(rgn);
-    }
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bi.bmiHeader.biWidth = tw as i32;
@@ -1198,6 +1332,33 @@ unsafe fn draw_bitmap(
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
+    // 1:1 快路径：缩略图居中于卡片留白内不越界，无需 SaveDC/Region/HALFTONE
+    if dw == tw as i32 && dh == th as i32 {
+        SetStretchBltMode(hdc, COLORONCOLOR);
+        StretchDIBits(
+            hdc,
+            x,
+            y,
+            dw,
+            dh,
+            0,
+            0,
+            tw as i32,
+            th as i32,
+            bgra.as_ptr() as *const c_void,
+            &bi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        return;
+    }
+    // 缩放路径（仅悬停/动画中的极少数卡片）：圆角内裁剪防越界
+    let saved = SaveDC(hdc);
+    let rgn = CreateRoundRectRgn(clip.left, clip.top, clip.right, clip.bottom, 24, 24);
+    if !rgn.is_null() {
+        ExtSelectClipRgn(hdc, rgn, RGN_AND);
+        DeleteObject(rgn);
+    }
     // HALFTONE 模式要求 DC 里选中一个画刷（白底匹配缩略图铺白），用 RAII 守卫保证逆序还原。
     SetStretchBltMode(hdc, HALFTONE);
     SetBrushOrgEx(hdc, x, y, std::ptr::null_mut());
@@ -1881,7 +2042,8 @@ unsafe fn paint(hwnd: HWND) {
 
     // 双缓冲：复用的内存 DC + 兼容位图，仅窗口尺寸变化时重建，
     // 避免每次重绘都分配/释放整窗大小的位图（1240×940 约 4.6MB）。
-    if app.back.as_ref().map_or(true, |b| b.width() != cw || b.height() != ch) {
+    let rebuilt_back = app.back.as_ref().map_or(true, |b| b.width() != cw || b.height() != ch);
+    if rebuilt_back {
         app.back = gdi::BackBuffer::new(hdc, cw, ch);
     }
     let Some(mdc) = app.back.as_ref().map(|b| b.dc()) else {
@@ -1889,13 +2051,44 @@ unsafe fn paint(hwnd: HWND) {
         EndPaint(hwnd, &ps);
         return;
     };
+    // 后缓冲首帧 / 窗口尺寸变化 / 存在浮层、提示气泡或拖拽高亮时全量重绘；
+    // 其余日常悬停 / 滚轮仅重绘失效矩形 ps.rcPaint，避免全窗反复重画。
+    let dirty: RECT = if rebuilt_back
+        || app.combo_open
+        || app.dir_menu_open
+        || app.bubble_view().is_some()
+        || app.drag_over
+    {
+        rc
+    } else {
+        let pr = ps.rcPaint;
+        RECT {
+            left: pr.left.max(0).min(cw),
+            top: pr.top.max(0).min(ch),
+            right: pr.right.max(0).min(cw),
+            bottom: pr.bottom.max(0).min(ch),
+        }
+    };
 
     // GDI+ 抗锯齿上下文：整帧绘制结束后自动释放
     let gfx_guard = GfxGuard::new(mdc);
 
-    // 铺页面底色：FillRect 直接接受画刷句柄，不需要选入 DC
+    // 裁剪限制在 dirty 内：GDI 与 GDI+ 同步设置，保证局部重绘不触碰其他区域
+    let saved_dc = SaveDC(mdc);
+    IntersectClipRect(mdc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+    if let Some(g) = active_gfx() {
+        GdipSetClipRectI(
+            g,
+            dirty.left,
+            dirty.top,
+            (dirty.right - dirty.left).max(0),
+            (dirty.bottom - dirty.top).max(0),
+            CombineModeReplace,
+        );
+    }
+    // 铺 dirty 底色：FillRect 直接接受画刷句柄，不需要选入 DC
     if let Some(page) = cached_brush(C_PAGE) {
-        FillRect(mdc, &rc, page as HBRUSH);
+        FillRect(mdc, &dirty, page as HBRUSH);
     }
 
     {
@@ -1924,8 +2117,16 @@ unsafe fn paint(hwnd: HWND) {
         let l = &app.layout;
         let hv_of = |a: Action| app.hover_value(a);
         let sc_of = |a: Action| app.press_scale(a);
+        // 判定控件（含阴影外扩 32px）是否与本次重绘区相交
+        let near = |r: &RECT, pad: i32| -> bool {
+            !(r.right + pad < dirty.left
+                || r.left - pad > dirty.right
+                || r.bottom + pad < dirty.top
+                || r.top - pad > dirty.bottom)
+        };
 
         // ---- 上传区（白底圆角大卡片 + 柔和投影，悬停/拖入淡蓝高亮，active 缩放 0.98）
+        if near(&l.zone, 32) {
         let zone_hv = if app.drag_over { 1.0 } else { hv_of(Action::Zone) };
         let zone_r = scale_rect(&l.zone, sc_of(Action::Zone));
         soft_shadow(mdc, &zone_r, R_ZONE, 0.9 + 0.4 * zone_hv);
@@ -2037,96 +2238,119 @@ unsafe fn paint(hwnd: HWND) {
             bottom: y + 26,
         };
         text(mdc, app.f_small, b, &br, C_MUTED, false, true);
+        }
 
         // ---- 信息行（轻量无底色，数值深色 + 单位次要色，间距舒展）
-        let dims = if app.canvas_w == 0 {
-            "—".to_string()
-        } else {
-            format!("{} × {}", app.canvas_w, app.canvas_h)
-        };
-        let pills = [
-            (dims, ""),
-            (n.to_string(), " 帧"),
-            (format!("{:.2}", app.duration_ms as f64 / 1000.0), " s"),
-            (fmt_size(app.file_bytes), ""),
-        ];
-        let mut px = l.grid.left;
         let row1_top = l.zone.bottom + 20;
-        for (val, label) in &pills {
-            let wv = text_width(mdc, app.f_small, val);
-            let wl = text_width(mdc, app.f_small, label);
-            let vr = RECT {
-                left: px,
-                top: row1_top,
-                right: px + wv + 4,
-                bottom: row1_top + 32,
+        let info_rect = RECT { left: l.grid.left, top: row1_top, right: l.clear.left - 16, bottom: row1_top + 34 };
+        if near(&info_rect, 8) {
+            let dims = if app.canvas_w == 0 {
+                "—".to_string()
+            } else {
+                format!("{} × {}", app.canvas_w, app.canvas_h)
             };
-            text(mdc, app.f_small, val, &vr, C_TEXT, false, true);
-            if !label.is_empty() {
-                let lr = RECT {
-                    left: px + wv + 1,
+            let pills = [
+                (dims, ""),
+                (n.to_string(), " 帧"),
+                (format!("{:.2}", app.duration_ms as f64 / 1000.0), " s"),
+                (fmt_size(app.file_bytes), ""),
+            ];
+            let mut px = l.grid.left;
+            for (val, label) in &pills {
+                let wv = text_width(mdc, app.f_small, val);
+                let wl = text_width(mdc, app.f_small, label);
+                let vr = RECT {
+                    left: px,
                     top: row1_top,
-                    right: px + wv + wl + 6,
+                    right: px + wv + 4,
                     bottom: row1_top + 32,
                 };
-                text(mdc, app.f_small, label, &lr, C_MUTED, false, true);
+                text(mdc, app.f_small, val, &vr, C_TEXT, false, true);
+                if !label.is_empty() {
+                    let lr = RECT {
+                        left: px + wv + 1,
+                        top: row1_top,
+                        right: px + wv + wl + 6,
+                        bottom: row1_top + 32,
+                    };
+                    text(mdc, app.f_small, label, &lr, C_MUTED, false, true);
+                }
+                px += wv + wl + 30;
             }
-            px += wv + wl + 30;
         }
 
         // ---- 次级白胶囊按钮（圆角胶囊 + 整片悬停加深 + active:scale 0.96）
-        button(mdc, app.f_body, &l.clear, "清空", false, hv_of(Action::Clear), sc_of(Action::Clear));
-        button(mdc, app.f_body, &l.select_all, "全选", false, hv_of(Action::SelectAll), sc_of(Action::SelectAll));
-        button(mdc, app.f_body, &l.select_none, "取消", false, hv_of(Action::SelectNone), sc_of(Action::SelectNone));
+        if near(&l.clear, 32) {
+            button(mdc, app.f_body, &l.clear, "清空", false, hv_of(Action::Clear), sc_of(Action::Clear));
+        }
+        if near(&l.select_all, 32) {
+            button(mdc, app.f_body, &l.select_all, "全选", false, hv_of(Action::SelectAll), sc_of(Action::SelectAll));
+        }
+        if near(&l.select_none, 32) {
+            button(mdc, app.f_body, &l.select_none, "取消", false, hv_of(Action::SelectNone), sc_of(Action::SelectNone));
+        }
 
         // 导出格式下拉
-        let combo_hv = hv_of(Action::Combo);
-        let cr_box = scale_rect(&l.combo, sc_of(Action::Combo));
-        soft_shadow(mdc, &cr_box, R_BTN, 0.45);
-        round_fill(mdc, &cr_box, R_BTN, mix_color(C_CARD, C_CARD_HOVER, combo_hv));
-        if app.combo_open {
-            round_stroke(mdc, &cr_box, R_BTN, C_BLUE, 1.2, false);
+        if near(&l.combo, 32) {
+            let combo_hv = hv_of(Action::Combo);
+            let cr_box = scale_rect(&l.combo, sc_of(Action::Combo));
+            soft_shadow(mdc, &cr_box, R_BTN, 0.45);
+            round_fill(mdc, &cr_box, R_BTN, mix_color(C_CARD, C_CARD_HOVER, combo_hv));
+            if app.combo_open {
+                round_stroke(mdc, &cr_box, R_BTN, C_BLUE, 1.2, false);
+            }
+            let mut cr = cr_box;
+            cr.left += 22;
+            cr.right -= 34;
+            text(mdc, app.f_body, app.fmt.label(), &cr, C_TEXT, false, true);
+            let acx = cr_box.right - 22;
+            let acy = (cr_box.top + cr_box.bottom) / 2;
+            let combo_chev = if app.combo_open {
+                C_BLUE
+            } else {
+                mix_color(C_MUTED, C_BLUE, combo_hv)
+            };
+            chevron(mdc, acx, acy, 4, combo_chev, app.combo_open);
         }
-        let mut cr = cr_box;
-        cr.left += 22;
-        cr.right -= 34;
-        text(mdc, app.f_body, app.fmt.label(), &cr, C_TEXT, false, true);
-        let acx = cr_box.right - 22;
-        let acy = (cr_box.top + cr_box.bottom) / 2;
-        let combo_chev = if app.combo_open {
-            C_BLUE
-        } else {
-            mix_color(C_MUTED, C_BLUE, combo_hv)
-        };
-        chevron(mdc, acx, acy, 4, combo_chev, app.combo_open);
 
         let dl_label = if app.selected_count == 0 {
             "下载选中".to_string()
         } else {
             format!("下载选中 ({})", app.selected_count)
         };
-        button(
-            mdc,
-            app.f_body,
-            &l.download,
-            &dl_label,
-            true,
-            hv_of(Action::Download),
-            sc_of(Action::Download),
-        );
-        button(
-            mdc,
-            app.f_body,
-            &l.zip,
-            "打包全部为 ZIP",
-            false,
-            hv_of(Action::Zip),
-            sc_of(Action::Zip),
-        );
+        if near(&l.download, 32) {
+            button(
+                mdc,
+                app.f_body,
+                &l.download,
+                &dl_label,
+                true,
+                hv_of(Action::Download),
+                sc_of(Action::Download),
+            );
+        }
+        if near(&l.zip, 32) {
+            button(
+                mdc,
+                app.f_body,
+                &l.zip,
+                "打包全部为 ZIP",
+                false,
+                hv_of(Action::Zip),
+                sc_of(Action::Zip),
+            );
+        }
 
         // ---- 帧网格（整块裁剪到网格区域内，滚动时卡片不会溢出到上传区/工具条）
-        let grid_rgn = CreateRectRgn(l.grid.left, l.grid.top, l.grid.right, l.grid.bottom);
-        SelectClipRgn(mdc, grid_rgn);
+        let grid_saved_dc = SaveDC(mdc);
+        let mut g_state: u32 = 0;
+        let has_g_state = if let Some(g) = active_gfx() {
+            GdipSaveGraphics(g, &mut g_state) == 0
+        } else {
+            false
+        };
+        if near(&l.grid, 0) {
+        IntersectClipRect(mdc, l.grid.left, l.grid.top, l.grid.right, l.grid.bottom);
         if let Some(g) = active_gfx() {
             GdipSetClipRectI(
                 g,
@@ -2134,7 +2358,7 @@ unsafe fn paint(hwnd: HWND) {
                 l.grid.top,
                 l.grid.right - l.grid.left,
                 l.grid.bottom - l.grid.top,
-                CombineModeReplace,
+                CombineModeIntersect,
             );
         }
 
@@ -2171,6 +2395,9 @@ unsafe fn paint(hwnd: HWND) {
         for i in l.visible_cards() {
             let card = l.card_rect(i);
             if card.bottom < l.grid.top || card.top > l.grid.bottom {
+                continue;
+            }
+            if !near(&card, 32) {
                 continue;
             }
             let f = &app.frames[i];
@@ -2242,15 +2469,17 @@ unsafe fn paint(hwnd: HWND) {
             );
         }
 
-        // 恢复裁剪：SelectObject(NULL) 不会清除裁剪区，必须用 SelectClipRgn(NULL)
-        SelectClipRgn(mdc, std::ptr::null_mut());
-        if let Some(g) = active_gfx() {
-            GdipResetClip(g);
         }
-        DeleteObject(grid_rgn);
+        // 恢复网格绘制前的裁剪与状态（保留外层 dirty 裁剪）
+        RestoreDC(mdc, grid_saved_dc);
+        if has_g_state {
+            if let Some(g) = active_gfx() {
+                GdipRestoreGraphics(g, g_state);
+            }
+        }
 
         // ---- 右侧纵向滚动条（仅内容溢出时显示）
-        if l.has_scroll {
+        if l.has_scroll && near(&l.scrollbar, 12) {
             round_fill(mdc, &l.scrollbar, 6, C_LINE);
             let thumb_active = app.drag_scroll || app.hover_thumb;
             let thumb_color = mix_color(C_BORDER, C_MUTED, if thumb_active { 1.0 } else { 0.0 });
@@ -2300,6 +2529,7 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         // ---- 左下角导出目录选择器（可自选 / 历史下拉 / 悬停显示完整路径）
+        if near(&l.dir_box, 40) {
         let dir_box = l.dir_box;
         let dir_scaled = scale_rect(&dir_box, sc_of(Action::DirBox));
         let label_rect = RECT {
@@ -2331,6 +2561,7 @@ unsafe fn paint(hwnd: HWND) {
             chev_color,
             app.dir_menu_open,
         );
+        }
 
         if app.dir_menu_open {
             let panel = l.dir_panel;
@@ -2398,6 +2629,7 @@ unsafe fn paint(hwnd: HWND) {
             None
         };
         if let Some(full) = tip {
+            if near(&l.dir_box, 52) {
             let max_w = (cw - 32).max(160);
             let tw = (text_width(mdc, app.f_small, &full) + 24).min(max_w);
             let anchor_top = if app.dir_menu_open {
@@ -2419,6 +2651,7 @@ unsafe fn paint(hwnd: HWND) {
             tr.left += 14;
             tr.right -= 14;
             text(mdc, app.f_small, &full, &tr, C_CARD, false, true);
+            }
         }
 
         // ---- 气泡提示
@@ -2451,8 +2684,21 @@ unsafe fn paint(hwnd: HWND) {
         }
     }
 
+    RestoreDC(mdc, saved_dc);
     drop(gfx_guard);
-    BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
+    if dirty.right > dirty.left && dirty.bottom > dirty.top {
+        BitBlt(
+            hdc,
+            dirty.left,
+            dirty.top,
+            dirty.right - dirty.left,
+            dirty.bottom - dirty.top,
+            mdc,
+            dirty.left,
+            dirty.top,
+            SRCCOPY,
+        );
+    }
     drop(app);
     EndPaint(hwnd, &ps);
 }
@@ -2591,6 +2837,59 @@ fn hit_action(l: &Layout, x: i32, y: i32) -> Action {
         return Action::Card(i);
     }
     Action::None
+}
+
+/// 控件动画（颜色渐变 / 按压缩放）可能影响的包围矩形（未外扩阴影余量）。
+fn rect_for_action(l: &Layout, a: Action) -> Option<RECT> {
+    match a {
+        Action::None => None,
+        Action::Zone => Some(l.zone),
+        Action::Clear => Some(l.clear),
+        Action::SelectAll => Some(l.select_all),
+        Action::SelectNone => Some(l.select_none),
+        Action::Combo => Some(l.combo),
+        Action::Download => Some(l.download),
+        Action::Zip => Some(l.zip),
+        Action::Card(i) if i < l.card_count => Some(l.card_rect(i)),
+        Action::ComboPick(i) => l.combo_items.get(i).copied(),
+        Action::DirBox => Some(l.dir_box),
+        Action::DirPick(i) => l.dir_rows.get(i).copied(),
+        Action::DirDelete(i) => l.dir_deletes.get(i).copied(),
+        Action::DirBrowse => Some(l.dir_pick),
+        Action::Card(_) => None,
+    }
+}
+
+/// 仅让指定控件的局部区域失效重绘（外扩 34px 覆盖阴影外扩与缩放余量），避免悬停动画全屏重绘。
+unsafe fn invalidate_actions(hwnd: HWND, l: &Layout, actions: &[Action]) {
+    let mut union: Option<RECT> = None;
+    for &a in actions {
+        if let Some(r) = rect_for_action(l, a) {
+            let padded = RECT {
+                left: r.left - 34,
+                top: r.top - 34,
+                right: r.right + 34,
+                bottom: r.bottom + 34,
+            };
+            union = Some(match union {
+                None => padded,
+                Some(u) => RECT {
+                    left: u.left.min(padded.left),
+                    top: u.top.min(padded.top),
+                    right: u.right.max(padded.right),
+                    bottom: u.bottom.max(padded.bottom),
+                },
+            });
+        }
+    }
+    match union {
+        Some(u) => {
+            InvalidateRect(hwnd, &u, 0);
+        }
+        None => {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+    }
 }
 
 unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
@@ -2807,7 +3106,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             };
             if need_timer {
-                SetTimer(hwnd, TIMER_HOVER, 15, None);
+                SetTimer(hwnd, TIMER_HOVER, 16, None);
             }
             0
         }
@@ -2815,10 +3114,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             // 按压阻尼反馈（active:scale）：仅改变绘制缩放，不改变原有点击触发时机与逻辑
-            let started_press = {
+            let mut started_press = false;
+            {
                 let mut app = app().lock().unwrap();
                 if app.busy {
-                    false
                 } else {
                     let (cw, ch) = client_size(hwnd);
                     let l = compute_layout(
@@ -2839,15 +3138,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         };
                         app.press_since = Instant::now();
                         app.press_release = None;
-                        true
-                    } else {
-                        false
+                        started_press = true;
                     }
                 }
             };
             if started_press {
-                SetTimer(hwnd, TIMER_HOVER, 15, None);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                SetTimer(hwnd, TIMER_HOVER, 16, None);
             }
             // 滚动条先消费点击；未命中再走常规控件/卡片逻辑
             if !on_scrollbar_down(hwnd, x, y) {
@@ -2867,10 +3163,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let (cw, ch) = client_size(hwnd);
-            let mut changed = false;
+            let mut invalid_rects: Vec<RECT> = Vec::new();
+            let mut hover_pair: Option<(Action, Action, Layout)> = None;
+            let mut grid_dirty = false;
             {
                 let mut app = app().lock().unwrap();
+                let (cw, ch) = client_size(hwnd);
                 let l = compute_layout(
                     cw,
                     ch,
@@ -2902,22 +3200,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         .clamp(0, l.scroll_max);
                     if next != app.scroll {
                         app.scroll = next;
-                        changed = true;
+                        grid_dirty = true;
                     }
                 }
 
                 // 悬停控件：驱动 500ms cubic-bezier(0.25,0.1,0.25,1) 渐入与渐出动画
                 let action = hit_action(&l, x, y);
                 if action != app.hover_action {
+                    let prev = app.hover_action;
                     app.set_hover(action);
-                    changed = true;
-                    SetTimer(hwnd, TIMER_HOVER, 15, None);
+                    hover_pair = Some((prev, action, l.clone()));
+                    SetTimer(hwnd, TIMER_HOVER, 16, None);
                 }
                 // 滑块悬停高亮
                 let ht = l.has_scroll && hit(&l.thumb, x, y);
                 if ht != app.hover_thumb {
                     app.hover_thumb = ht;
-                    changed = true;
+                    invalid_rects.push(l.scrollbar);
                 }
 
                 // 导出目录选择器的悬停状态
@@ -2947,71 +3246,103 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         h_dir_box = false;
                     }
                 }
-                if h_dir_box != app.hover_dir_box {
+                if h_dir_box != app.hover_dir_box
+                    || h_dir_item != app.hover_dir_item
+                    || h_dir_delete != app.hover_dir_delete
+                    || h_dir_pick != app.hover_dir_pick
+                {
                     app.hover_dir_box = h_dir_box;
-                    changed = true;
-                }
-                if h_dir_item != app.hover_dir_item {
                     app.hover_dir_item = h_dir_item;
-                    changed = true;
-                }
-                if h_dir_delete != app.hover_dir_delete {
                     app.hover_dir_delete = h_dir_delete;
-                    changed = true;
-                }
-                if h_dir_pick != app.hover_dir_pick {
                     app.hover_dir_pick = h_dir_pick;
-                    changed = true;
+                    // 覆盖目录框、任意宽度的上方 tooltip 及目录下拉面板区域
+                    let dir_area = RECT {
+                        left: l.grid.left - 20,
+                        top: if app.dir_menu_open { l.dir_panel.top - 40 } else { l.dir_box.top - 64 },
+                        right: l.grid.right + 20,
+                        bottom: l.dir_box.bottom + 20,
+                    };
+                    invalid_rects.push(dir_area);
                 }
             }
-            if changed {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+            for r in &invalid_rects {
+                InvalidateRect(hwnd, r, 0);
+            }
+            if grid_dirty {
+                let g = app().lock().unwrap().layout.grid;
+                InvalidateRect(hwnd, &g, 0);
+            }
+            if let Some((prev, next, l)) = hover_pair {
+                invalidate_actions(hwnd, &l, &[prev, next]);
             }
             0
         }
         WM_MOUSELEAVE => {
-            let mut changed = false;
+            let mut invalidate_actions_list = false;
+            let mut l_snap = None;
+            let mut prev_hover = Action::None;
+            let mut other_dirty = false;
+            let l_for_dir;
             {
                 let mut app = app().lock().unwrap();
                 app.mouse_tracked = false;
                 if app.hover_action != Action::None {
+                    prev_hover = app.hover_action;
                     app.set_hover(Action::None);
-                    SetTimer(hwnd, TIMER_HOVER, 15, None);
-                    changed = true;
+                    SetTimer(hwnd, TIMER_HOVER, 16, None);
+                    invalidate_actions_list = true;
+                    l_snap = Some(app.layout.clone());
                 }
                 if app.hover_thumb {
                     app.hover_thumb = false;
-                    changed = true;
+                    other_dirty = true;
                 }
-                if app.hover_dir_box {
+                if app.hover_dir_box
+                    || app.hover_dir_item.is_some()
+                    || app.hover_dir_delete.is_some()
+                    || app.hover_dir_pick
+                {
                     app.hover_dir_box = false;
-                    changed = true;
-                }
-                if app.hover_dir_item.is_some() {
                     app.hover_dir_item = None;
-                    changed = true;
-                }
-                if app.hover_dir_delete.is_some() {
                     app.hover_dir_delete = None;
-                    changed = true;
-                }
-                if app.hover_dir_pick {
                     app.hover_dir_pick = false;
-                    changed = true;
+                    other_dirty = true;
                 }
+                l_for_dir = app.layout.clone();
             }
-            if changed {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+            if other_dirty {
+                let r = RECT {
+                    left: l_for_dir.grid.left - 20,
+                    top: l_for_dir.dir_box.top - 64,
+                    right: l_for_dir.grid.right + 20,
+                    bottom: l_for_dir.dir_box.bottom + 20,
+                };
+                let sb = l_for_dir.scrollbar;
+                InvalidateRect(hwnd, &r, 0);
+                InvalidateRect(hwnd, &sb, 0);
+            }
+            if invalidate_actions_list {
+                if let Some(l) = l_snap {
+                    invalidate_actions(hwnd, &l, &[prev_hover]);
+                }
             }
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
-            // 向上滚动 delta > 0，内容上移 => scroll 减小
-            let steps = (delta / 120).clamp(-8, 8);
-            let mut changed = false;
+            let mut delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+            // 合并消息队列中积压的滚轮消息，防止连续快速滚动时事件堆积、松手后仍在滞后滚动
+            let mut extra: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut extra, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE) != 0 {
+                delta += ((extra.wParam >> 16) & 0xFFFF) as i16 as i32;
+            }
+            let mut next_grid: Option<RECT> = None;
             {
                 let mut app = app().lock().unwrap();
+                // 累积高精度滚轮 / 触控板的小步进余量，向上滚动 delta > 0 时内容上移 => scroll 减小
+                let total = app.wheel_carry + delta;
+                let raw_steps = total / 120;
+                app.wheel_carry = total - raw_steps * 120;
+                let steps = raw_steps.clamp(-8, 8);
                 let (cw, ch) = client_size(hwnd);
                 let l = compute_layout(
                     cw,
@@ -3025,14 +3356,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let next = (app.scroll - steps * 48).clamp(0, l.scroll_max);
                 if next != app.scroll {
                     app.scroll = next;
-                    changed = true;
+                    next_grid = Some(l.grid);
                 }
             }
-            // 只有真正滚动时才重绘，避免无效刷新造成闪烁
-            if changed {
-                let mut full: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut full);
-                InvalidateRect(hwnd, &full, 0);
+            // 滚轮只重绘网格区域（上传区、工具条与底栏完全不动）
+            if let Some(g) = next_grid {
+                InvalidateRect(hwnd, &g, 0);
             }
             0
         }
@@ -3104,7 +3433,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             } else if wp == TIMER_HOVER {
-                let done = {
+                let (done, l_now, anim_actions) = {
                     let mut app = app().lock().unwrap();
                     // 按压状态推进：左键松开（且至少按满 90ms 保留手感）或超时后进入回弹
                     if app.press_action != Action::None {
@@ -3125,6 +3454,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         }
                     }
+                    let leaving = app.leave_action;
                     if app.leave_action != Action::None
                         && app.leave_since.elapsed().as_secs_f32() >= 0.5
                     {
@@ -3133,12 +3463,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let hover_busy = (app.hover_action != Action::None
                         && app.hover_since.elapsed().as_secs_f32() < 0.5)
                         || app.leave_action != Action::None;
-                    !(hover_busy || app.press_action != Action::None)
+                    let actions = [app.hover_action, leaving, app.press_action];
+                    (!(hover_busy || app.press_action != Action::None), app.layout.clone(), actions)
                 };
                 if done {
                     KillTimer(hwnd, TIMER_HOVER);
                 }
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                invalidate_actions(hwnd, &l_now, &anim_actions);
             }
             0
         }
@@ -3499,5 +3830,144 @@ mod tests {
         app.press_from = held;
         app.press_release = Some(Instant::now() - std::time::Duration::from_millis(300));
         assert!((app.press_scale(Action::Download) - 1.0).abs() < 1e-5);
+    }
+
+    /// 绘制热点性能基准（cargo test --release --lib bench_draw_hotspots -- --ignored --nocapture --test-threads=1）
+    #[test]
+    #[ignore]
+    fn bench_draw_hotspots() {
+        unsafe {
+            use std::time::Duration;
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("WapngBenchWindow");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0, 0, 1240, 940,
+                std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+
+            // 大图缩略图（接近 212×220 上限），模拟用户上传大尺寸素材的负载
+            let rgba = vec![150u8; 1200 * 1200 * 4];
+            {
+                let mut app = app().lock().unwrap();
+                app.reset();
+                for i in 0..40 {
+                    let (tw, th, thumb) = make_thumb(&rgba, 1200, 1200);
+                    app.frames.push(Frame {
+                        no: i + 1,
+                        delay_ms: 80,
+                        w: 1200,
+                        h: 1200,
+                        rgba: Arc::from(rgba.clone()),
+                        thumb,
+                        tw,
+                        th,
+                        sel: false,
+                    });
+                }
+            }
+            UpdateWindow(hwnd);
+            let rounds = 40;
+
+            // 1) 全量重绘（含 BitBlt 上屏）
+            let t0 = Instant::now();
+            for _ in 0..rounds {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                UpdateWindow(hwnd);
+            }
+            let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+
+            // 2) 按钮悬停动画（局部重绘）
+            let l = app().lock().unwrap().layout.clone();
+            let idx_ms;
+            let t1 = Instant::now();
+            for step in 0..rounds {
+                {
+                    let mut app = app().lock().unwrap();
+                    app.hover_action = Action::SelectAll;
+                    app.hover_since = Instant::now() - Duration::from_millis(step as u64 * 12);
+                }
+                invalidate_actions(hwnd, &l, &[Action::SelectAll]);
+                UpdateWindow(hwnd);
+            }
+            idx_ms = t1.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+
+            // 3) 导出目录框悬停（局部重绘，含 tooltip）
+            let t2 = Instant::now();
+            for step in 0..rounds {
+                {
+                    let mut app = app().lock().unwrap();
+                    app.hover_action = Action::DirBox;
+                    app.hover_dir_box = true;
+                    app.hover_since = Instant::now() - Duration::from_millis(step as u64 * 12);
+                }
+                invalidate_actions(hwnd, &l, &[Action::DirBox]);
+                UpdateWindow(hwnd);
+            }
+            let dir_ms = t2.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+
+            // 4) 滚轮滚动（网格局部重绘）
+            let grid = l.grid;
+            let t3 = Instant::now();
+            for step in 0..rounds {
+                {
+                    let mut app = app().lock().unwrap();
+                    app.scroll = (step as i32 * 48).clamp(0, l.scroll_max);
+                    app.hover_dir_box = false;
+                    app.hover_action = Action::None;
+                }
+                InvalidateRect(hwnd, &grid, 0);
+                UpdateWindow(hwnd);
+            }
+            let wheel_ms = t3.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+
+            println!(
+                "E2E paint: full={full_ms:.2}ms ({:.0}fps) | btn_hover_partial={idx_ms:.3}ms ({:.0}fps) | dir_hover_partial={dir_ms:.3}ms ({:.0}fps) | wheel_grid_partial={wheel_ms:.2}ms ({:.0}fps)",
+                1000.0 / full_ms,
+                1000.0 / idx_ms.max(0.001),
+                1000.0 / dir_ms.max(0.001),
+                1000.0 / wheel_ms.max(0.001),
+            );
+
+            {
+                let mut app = app().lock().unwrap();
+                app.reset();
+                app.hover_action = Action::None;
+                app.hover_dir_box = false;
+            }
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn rect_for_action_maps_controls() {
+        let l = compute_layout(1240, 940, 12, 0, false, false, 0);
+        assert!(rect_for_action(&l, Action::None).is_none());
+        for a in [
+            Action::Zone, Action::Clear, Action::SelectAll, Action::SelectNone,
+            Action::Combo, Action::Download, Action::Zip, Action::DirBox, Action::Card(0),
+        ] {
+            assert!(rect_for_action(&l, a).is_some(), "missing rect for {a:?}");
+        }
+        assert!(rect_for_action(&l, Action::Card(99)).is_none());
     }
 }
