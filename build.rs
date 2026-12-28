@@ -31,8 +31,8 @@ fn main() {
         res.set("ProductName", "WebP / APNG 动画帧分解工具");
         res.set("InternalName", "wapng-split");
         res.set("OriginalFilename", "wapng-split.exe");
-        // 对外发行版只叫 v1.1；Cargo 的 1.1.0 只是合法的 semver 写法。
-        let vtext = "v1.1".to_string();
+        // 版本资源字符串与 Cargo.toml 版本保持一致（带 v 前缀，如 v1.3.0）。
+        let vtext = format!("v{version}");
         res.set("ProductVersion", &vtext);
         res.set("FileVersion", &vtext);
         if let Err(e) = res.compile() {
