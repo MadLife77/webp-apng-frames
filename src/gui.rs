@@ -122,6 +122,21 @@ fn ease_apple(t: f32) -> f32 {
     sy((lo + hi) * 0.5)
 }
 
+fn anim_now() -> Instant {
+    #[cfg(test)]
+    {
+        if let Some(t) = TEST_ANIM_NOW.with(|c| c.get()) {
+            return t;
+        }
+    }
+    Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ANIM_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
 /// 围绕中心按比例缩放矩形（用于 active:scale 视觉反馈）。
 fn scale_rect(r: &RECT, s: f32) -> RECT {
     if (s - 1.0).abs() < 0.001 {
@@ -160,6 +175,8 @@ const DIR_PANEL_PAD: i32 = 6;
 const DIR_DELETE_W: i32 = 24;
 const DIR_DELETE_H: i32 = 22;
 const MAX_RECENT_DIRS: usize = 5;
+const DIR_OPEN_SECS: f32 = 0.18;
+const DIR_CLOSE_SECS: f32 = 0.14;
 
 // 文字字号：标题（600 字重紧缩字距）/ 正文（400）/ 次要说明（400）
 const F_TITLE: i32 = 30;
@@ -312,6 +329,9 @@ struct App {
     /// 选择过的导出目录（最近优先，最多 MAX_RECENT_DIRS 条）
     recent_dirs: Vec<PathBuf>,
     dir_menu_open: bool,
+    dir_anim_from: f32,
+    dir_anim_since: Instant,
+    dir_anim_active: bool,
     hover_dir_box: bool,
     hover_dir_item: Option<usize>,
     hover_dir_delete: Option<usize>,
@@ -329,6 +349,8 @@ struct App {
     leave_action: Action,
     leave_from: f32,
     leave_since: Instant,
+    /// 其他仍在渐出中的悬停项：(动作, 渐出起点强度, 起始时刻)，避免快速扫过时旧项残留
+    extra_leaves: Vec<(Action, f32, Instant)>,
     /// 鼠标按压缩放状态（active:scale 阻尼反馈）
     press_action: Action,
     press_dip: f32,
@@ -363,6 +385,7 @@ unsafe impl Sync for App {}
 
 impl App {
     fn new() -> Self {
+        let now = anim_now();
         let (out_dir, recent_dirs) = load_prefs();
         Self {
             frames: Vec::new(),
@@ -376,6 +399,9 @@ impl App {
             out_dir,
             recent_dirs,
             dir_menu_open: false,
+            dir_anim_from: 0.0,
+            dir_anim_since: now,
+            dir_anim_active: false,
             hover_dir_box: false,
             hover_dir_item: None,
             hover_dir_delete: None,
@@ -385,13 +411,14 @@ impl App {
             load_errors: Vec::new(),
             combo_open: false,
             hover_action: Action::None,
-            hover_since: Instant::now(),
+            hover_since: now,
             leave_action: Action::None,
             leave_from: 0.0,
-            leave_since: Instant::now(),
+            leave_since: now,
+            extra_leaves: Vec::new(),
             press_action: Action::None,
             press_dip: 0.0,
-            press_since: Instant::now(),
+            press_since: now,
             press_from: 1.0,
             press_release: None,
             drag_over: false,
@@ -412,16 +439,27 @@ impl App {
     }
 
     /// 控件当前悬停强度 0..=1（cubic-bezier(0.25,0.1,0.25,1)，500ms）。
+    #[cfg(test)]
     fn hover_value(&self, a: Action) -> f32 {
+        self.hover_value_at(a, anim_now())
+    }
+
+    fn hover_value_at(&self, a: Action, now: Instant) -> f32 {
         if a == Action::None {
             return 0.0;
         }
         if self.hover_action == a {
-            return ease_apple(self.hover_since.elapsed().as_secs_f32() / 0.5);
+            return ease_apple(now.saturating_duration_since(self.hover_since).as_secs_f32() / 0.5);
         }
         if self.leave_action == a {
-            let k = (self.leave_since.elapsed().as_secs_f32() / 0.5).min(1.0);
+            let k = (now.saturating_duration_since(self.leave_since).as_secs_f32() / 0.5).min(1.0);
             return self.leave_from * (1.0 - ease_apple(k));
+        }
+        for &(la, from, since) in &self.extra_leaves {
+            if la == a {
+                let k = (now.saturating_duration_since(since).as_secs_f32() / 0.5).min(1.0);
+                return from * (1.0 - ease_apple(k));
+            }
         }
         0.0
     }
@@ -430,30 +468,84 @@ impl App {
         if self.hover_action == next {
             return;
         }
-        let cur = self.hover_value(self.hover_action);
-        if self.hover_action != Action::None && cur > 0.005 {
-            self.leave_action = self.hover_action;
-            self.leave_from = cur;
-            self.leave_since = Instant::now();
+        let now = anim_now();
+        // 先读取当前各动画在 now 的实时值，再改状态（顺序不能颠倒）
+        let prev_leave = self.leave_action;
+        let prev_leave_val = if prev_leave != Action::None { self.hover_value_at(prev_leave, now) } else { 0.0 };
+        let prev_hover = self.hover_action;
+        let prev_hv = if prev_hover != Action::None { self.hover_value_at(prev_hover, now) } else { 0.0 };
+
+        self.extra_leaves.retain(|e| {
+            e.0 != next && now.saturating_duration_since(e.2).as_secs_f32() < 0.5
+        });
+        // 原 leave_action 若仍在渐出且未成为新悬停项，转入 extra_leaves 以当前强度继续平滑渐出
+        if prev_leave != Action::None && prev_leave != next && prev_leave_val > 0.001 {
+            self.extra_leaves.retain(|e| e.0 != prev_leave);
+            self.extra_leaves.push((prev_leave, prev_leave_val, now));
+        }
+        if prev_hover != Action::None && prev_hv > 0.005 {
+            self.leave_action = prev_hover;
+            self.leave_from = prev_hv;
+            self.leave_since = now;
         } else {
             self.leave_action = Action::None;
         }
         self.hover_action = next;
-        self.hover_since = Instant::now();
+        self.hover_since = now;
     }
 
-    /// 按压阻尼缩放：按住平滑下沉至 1-dip，松开后丝滑回弹至 1.0。
+    /// 按压阻尼缩放：按住快速下沉至 1-dip（100ms ease-out 消除迟滞），松开后 250ms 丝滑回弹至 1.0。
+    #[cfg(test)]
     fn press_scale(&self, a: Action) -> f32 {
+        self.press_scale_at(a, anim_now())
+    }
+
+    fn press_scale_at(&self, a: Action, now: Instant) -> f32 {
         if self.press_action != a || a == Action::None {
             return 1.0;
         }
         match self.press_release {
-            None => 1.0 - self.press_dip * ease_apple(self.press_since.elapsed().as_secs_f32() / 0.12),
+            None => {
+                let k = (now.saturating_duration_since(self.press_since).as_secs_f32() / 0.10).min(1.0);
+                let ease_out = 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k);
+                1.0 - self.press_dip * ease_out
+            }
             Some(t0) => {
-                let k = ease_apple(t0.elapsed().as_secs_f32() / 0.25);
+                let k = ease_apple(now.saturating_duration_since(t0).as_secs_f32() / 0.25);
                 self.press_from + (1.0 - self.press_from) * k
             }
         }
+    }
+
+    /// 目录下拉菜单开合切换：记录当前动画进度作为新过渡起点，打断时连续无跳变。
+    fn set_dir_menu(&mut self, open: bool) {
+        if self.dir_menu_open == open {
+            return;
+        }
+        let now = anim_now();
+        self.dir_anim_from = self.dir_menu_progress_at(now);
+        self.dir_anim_since = now;
+        self.dir_menu_open = open;
+        self.dir_anim_active = true;
+        self.hover_dir_item = None;
+        self.hover_dir_delete = None;
+        self.hover_dir_pick = false;
+    }
+
+    fn dir_menu_progress_at(&self, now: Instant) -> f32 {
+        let dur = if self.dir_menu_open { DIR_OPEN_SECS } else { DIR_CLOSE_SECS };
+        let k = ease_apple(now.saturating_duration_since(self.dir_anim_since).as_secs_f32() / dur);
+        let p = if self.dir_menu_open {
+            self.dir_anim_from + (1.0 - self.dir_anim_from) * k
+        } else {
+            self.dir_anim_from * (1.0 - k)
+        };
+        p.clamp(0.0, 1.0)
+    }
+
+    fn dir_menu_finished(&self, now: Instant) -> bool {
+        let dur = if self.dir_menu_open { DIR_OPEN_SECS } else { DIR_CLOSE_SECS };
+        now.saturating_duration_since(self.dir_anim_since).as_secs_f32() >= dur
     }
 
     fn reset(&mut self) {
@@ -2075,7 +2167,6 @@ unsafe fn paint(hwnd: HWND) {
     // 其余日常悬停 / 滚轮仅重绘失效矩形 ps.rcPaint，避免全窗反复重画。
     let dirty: RECT = if rebuilt_back
         || app.combo_open
-        || app.dir_menu_open
         || app.bubble_view().is_some()
         || app.drag_over
     {
@@ -2135,8 +2226,9 @@ unsafe fn paint(hwnd: HWND) {
             app.recent_dirs.len(),
         );
         let l = &app.layout;
-        let hv_of = |a: Action| app.hover_value(a);
-        let sc_of = |a: Action| app.press_scale(a);
+        let frame_now = anim_now();
+        let hv_of = |a: Action| app.hover_value_at(a, frame_now);
+        let sc_of = |a: Action| app.press_scale_at(a, frame_now);
         // 判定控件（含阴影外扩 32px）是否与本次重绘区相交
         let near = |r: &RECT, pad: i32| -> bool {
             !(r.right + pad < dirty.left
@@ -2556,15 +2648,15 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         // ---- 左下角导出目录选择器（可自选 / 历史下拉 / 悬停显示完整路径）
-        if near(&l.dir_box, 40) {
         let dir_box = l.dir_box;
-        let dir_scaled = scale_rect(&dir_box, sc_of(Action::DirBox));
         let label_rect = RECT {
             left: l.grid.left,
             top: dir_box.top,
             right: dir_box.left - 8,
             bottom: dir_box.bottom,
         };
+        if near(&dir_box, 40) || near(&label_rect, 4) {
+        let dir_scaled = scale_rect(&dir_box, sc_of(Action::DirBox));
         text(mdc, app.f_small, "导出目录：", &label_rect, C_MUTED, false, true);
 
         let box_hv = if app.dir_menu_open { 1.0 } else { hv_of(Action::DirBox) };
@@ -2590,59 +2682,116 @@ unsafe fn paint(hwnd: HWND) {
         );
         }
 
-        if app.dir_menu_open {
-            let panel = l.dir_panel;
-            soft_shadow(mdc, &panel, 14, 1.2, &cur_clip);
-            round_fill(mdc, &panel, 14, C_CARD);
-
-            for i in 0..l.dir_rows.len() {
-                let row = l.dir_rows[i];
-                let item_hv = hv_of(Action::DirPick(i));
-                let del_hover = app.hover_dir_delete == Some(i);
-                if item_hv > 0.01 || del_hover {
-                    round_fill(mdc, &row, 10, mix_color(C_CARD, C_BLUE_BG, item_hv.max(0.6 * if del_hover { 1.0 } else { 0.0 })));
-                }
-                let full = app
-                    .recent_dirs
-                    .get(i)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                let shown = ellipsize_path(mdc, app.f_small, &full, DIR_PATH_W);
-                let tr = RECT {
-                    left: row.left + 14,
-                    top: row.top,
-                    right: row.left + 8 + DIR_PATH_W,
-                    bottom: row.bottom,
-                };
-                text(
-                    mdc,
-                    app.f_small,
-                    &shown,
-                    &tr,
-                    mix_color(C_TEXT, C_BLUE, item_hv),
-                    false,
-                    true,
-                );
-                let d = l.dir_deletes[i];
-                round_fill(mdc, &d, R_PILL, if del_hover { C_RED } else { C_PILL });
-                draw_cross(mdc, &d, if del_hover { C_CARD } else { C_MUTED }, 1.6);
-            }
-
-            let pick_hv = hv_of(Action::DirBrowse);
-            if pick_hv > 0.01 {
-                round_fill(mdc, &l.dir_pick, 10, mix_color(C_CARD, C_BLUE_BG, pick_hv));
-            }
-            let mut pick_r = l.dir_pick;
-            pick_r.left += 14;
-            text(
-                mdc,
-                app.f_small,
-                "选择文件夹…",
-                &pick_r,
-                mix_color(C_TEXT, C_BLUE, pick_hv),
-                false,
+        // 目录下拉面板：展开/收起动画（底部锚定高度揭示，内容保持原尺寸不压缩，裁剪到当前面板高度）
+        let menu_t = app.dir_menu_progress_at(frame_now);
+        if menu_t > 0.0 {
+            let pl = compute_layout(
+                cw,
+                ch,
+                n,
+                app.scroll,
+                app.combo_open,
                 true,
+                app.recent_dirs.len(),
             );
+            let panel_final = pl.dir_panel;
+            if near(&panel_final, 40) {
+                let full_h = (panel_final.bottom - panel_final.top).max(0);
+                let cur_h = (full_h as f32 * menu_t.clamp(0.0, 1.0)).round() as i32;
+                let cur_panel = RECT {
+                    left: panel_final.left,
+                    top: panel_final.bottom - cur_h,
+                    right: panel_final.right,
+                    bottom: panel_final.bottom,
+                };
+                if cur_h > 0 {
+                    soft_shadow(mdc, &cur_panel, 14, 1.2, &cur_clip);
+                    round_fill(mdc, &cur_panel, 14, C_CARD);
+
+                    let clip_r = intersect_rects(&cur_panel, &cur_clip);
+                    let panel_dc_saved = SaveDC(mdc);
+                    let mut pg_state: u32 = 0;
+                    let has_pg = if let Some(g) = active_gfx() {
+                        GdipSaveGraphics(g, &mut pg_state) == 0
+                    } else {
+                        false
+                    };
+                    IntersectClipRect(mdc, clip_r.left, clip_r.top, clip_r.right.max(clip_r.left), clip_r.bottom.max(clip_r.top));
+                    if let Some(g) = active_gfx() {
+                        GdipSetClipRectI(
+                            g,
+                            clip_r.left,
+                            clip_r.top,
+                            (clip_r.right - clip_r.left).max(0),
+                            (clip_r.bottom - clip_r.top).max(0),
+                            CombineModeIntersect,
+                        );
+                    }
+                    let outer_clip = cur_clip;
+                    cur_clip = clip_r;
+                    set_current_gdi_clip(&cur_clip);
+
+                    for i in 0..pl.dir_rows.len() {
+                        let row = pl.dir_rows[i];
+                        let item_hv = hv_of(Action::DirPick(i));
+                        let del_hover = app.hover_dir_delete == Some(i);
+                        if item_hv > 0.01 || del_hover {
+                            round_fill(mdc, &row, 10, mix_color(C_CARD, C_BLUE_BG, item_hv.max(0.6 * if del_hover { 1.0 } else { 0.0 })));
+                        }
+                        let full = app
+                            .recent_dirs
+                            .get(i)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let shown = ellipsize_path(mdc, app.f_small, &full, DIR_PATH_W);
+                        let tr = RECT {
+                            left: row.left + 14,
+                            top: row.top,
+                            right: row.left + 8 + DIR_PATH_W,
+                            bottom: row.bottom,
+                        };
+                        text(
+                            mdc,
+                            app.f_small,
+                            &shown,
+                            &tr,
+                            mix_color(C_TEXT, C_BLUE, item_hv),
+                            false,
+                            true,
+                        );
+                        let d = pl.dir_deletes[i];
+                        round_fill(mdc, &d, R_PILL, if del_hover { C_RED } else { C_PILL });
+                        draw_cross(mdc, &d, if del_hover { C_CARD } else { C_MUTED }, 1.6);
+                    }
+
+                    let pick_hv = hv_of(Action::DirBrowse);
+                    if pick_hv > 0.01 {
+                        round_fill(mdc, &pl.dir_pick, 10, mix_color(C_CARD, C_BLUE_BG, pick_hv));
+                    }
+                    let mut pick_r = pl.dir_pick;
+                    pick_r.left += 14;
+                    text(
+                        mdc,
+                        app.f_small,
+                        "选择文件夹…",
+                        &pick_r,
+                        mix_color(C_TEXT, C_BLUE, pick_hv),
+                        false,
+                        true,
+                    );
+
+                    cur_clip = outer_clip;
+                    set_current_gdi_clip(&cur_clip);
+                    if has_pg {
+                        if let Some(g) = active_gfx() {
+                            GdipRestoreGraphics(g, pg_state);
+                        }
+                    }
+                    if panel_dc_saved != 0 {
+                        RestoreDC(mdc, panel_dc_saved);
+                    }
+                }
+            }
         }
 
         // 悬停路径时在气泡里显示完整路径（悬停删除按钮时不显示）
@@ -2656,7 +2805,6 @@ unsafe fn paint(hwnd: HWND) {
             None
         };
         if let Some(full) = tip {
-            if near(&l.dir_box, 52) {
             let max_w = (cw - 32).max(160);
             let tw = (text_width(mdc, app.f_small, &full) + 24).min(max_w);
             let anchor_top = if app.dir_menu_open {
@@ -2672,12 +2820,13 @@ unsafe fn paint(hwnd: HWND) {
                 right: tx + tw,
                 bottom: ty + 28,
             };
-            soft_shadow(mdc, &tip_rect, R_PILL, 0.6, &cur_clip);
-            round_fill(mdc, &tip_rect, R_PILL, C_DARK);
-            let mut tr = tip_rect;
-            tr.left += 14;
-            tr.right -= 14;
-            text(mdc, app.f_small, &full, &tr, C_CARD, false, true);
+            if near(&tip_rect, 26) {
+                soft_shadow(mdc, &tip_rect, R_PILL, 0.6, &cur_clip);
+                round_fill(mdc, &tip_rect, R_PILL, C_DARK);
+                let mut tr = tip_rect;
+                tr.left += 14;
+                tr.right -= 14;
+                text(mdc, app.f_small, &full, &tr, C_CARD, false, true);
             }
         }
 
@@ -2714,6 +2863,12 @@ unsafe fn paint(hwnd: HWND) {
     RestoreDC(mdc, saved_dc);
     drop(gfx_guard);
     if dirty.right > dirty.left && dirty.bottom > dirty.top {
+        // mdc 在整个 dirty 外接矩形上被重画；上屏也必须覆盖同一矩形（不受 BeginPaint 非矩形更新区空洞裁剪），
+        // 否则外接矩形内未上屏的像素会与屏幕产生永久分叉（矩形残块/补丁）。
+        let scr_saved = SaveDC(hdc);
+        if scr_saved != 0 {
+            ExtSelectClipRgn(hdc, std::ptr::null_mut(), RGN_COPY);
+        }
         BitBlt(
             hdc,
             dirty.left,
@@ -2725,6 +2880,9 @@ unsafe fn paint(hwnd: HWND) {
             dirty.top,
             SRCCOPY,
         );
+        if scr_saved != 0 {
+            RestoreDC(hdc, scr_saved);
+        }
     }
     drop(app);
     EndPaint(hwnd, &ps);
@@ -2914,10 +3072,72 @@ unsafe fn invalidate_actions(hwnd: HWND, l: &Layout, actions: &[Action]) {
         Some(u) => {
             InvalidateRect(hwnd, &u, 0);
         }
-        None => {
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+        None => {} // 无目标动作时不触发全屏失效
+    }
+}
+
+/// 计算指定开合状态下应显示的目录路径 tooltip 矩形（与 paint 内公式一致，用于局部精确失效）。
+fn dir_tip_rect_for(app: &App, cw: i32, ch: i32, menu_open: bool, cur_layout: &Layout) -> Option<RECT> {
+    let full = if app.hover_dir_delete.is_some() {
+        return None;
+    } else if let Some(i) = app.hover_dir_item {
+        app.recent_dirs.get(i).map(|p| p.display().to_string())
+    } else if app.hover_dir_box {
+        Some(app.out_dir.display().to_string())
+    } else {
+        None
+    }?;
+    let mdc = app.back.as_ref().map(|b| b.dc())?;
+    if app.f_small.is_null() {
+        return None;
+    }
+    let max_w = (cw - 32).max(160);
+    let tw = (text_width(mdc, app.f_small, &full) + 24).min(max_w);
+    let anchor_top = if menu_open {
+        compute_layout(cw, ch, app.frames.len(), app.scroll, app.combo_open, true, app.recent_dirs.len()).dir_panel.top
+    } else {
+        cur_layout.dir_box.top
+    };
+    let ty = (anchor_top - 34).max(8);
+    let tx = cur_layout.dir_box.left.clamp(8, (cw - tw - 8).max(8));
+    Some(RECT { left: tx, top: ty, right: tx + tw, bottom: ty + 28 })
+}
+
+/// 目录选择器 + 下拉面板（最大可能高度）+ 气泡提示（新旧锚点）的局部失效外接矩形（非全窗）。
+fn dir_ui_dirty_rect(app: &App, cw: i32, ch: i32) -> RECT {
+    let pl = compute_layout(
+        cw,
+        ch,
+        app.frames.len(),
+        app.scroll,
+        false,
+        true,
+        MAX_RECENT_DIRS,
+    );
+    let mut r = RECT {
+        left: (pl.dir_box.left - 140).max(0),
+        top: (pl.dir_panel.top - 64).max(0),
+        right: (pl.dir_box.right + 36).min(cw),
+        bottom: (pl.dir_box.bottom + 34).min(ch),
+    };
+    if app.hover_dir_box || app.hover_dir_item.is_some() {
+        if let Some(b) = app.back.as_ref() {
+            if !app.f_small.is_null() {
+                let mdc = b.dc();
+                let mut tw_max = text_width(mdc, app.f_small, &app.out_dir.display().to_string());
+                for p in &app.recent_dirs {
+                    tw_max = tw_max.max(text_width(mdc, app.f_small, &p.display().to_string()));
+                }
+                let max_w = (cw - 32).max(160);
+                let tw = (tw_max + 24).min(max_w);
+                let t_left = ((cw - tw - 8).max(8).min(pl.dir_box.left)) - 26;
+                let t_right = pl.dir_box.left + tw + 26;
+                r.left = r.left.min(t_left.max(0));
+                r.right = r.right.max(t_right.min(cw));
+            }
         }
     }
+    r
 }
 
 unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
@@ -2979,10 +3199,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 Action::DirPick(_) | Action::DirDelete(_) | Action::DirBrowse | Action::DirBox
             )
         {
-            app.dir_menu_open = false;
-            app.hover_dir_item = None;
-            app.hover_dir_delete = None;
-            app.hover_dir_pick = false;
+            app.set_dir_menu(false);
         }
 
         match action {
@@ -3013,30 +3230,22 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             }
             Action::Combo => {
                 app.combo_open = !app.combo_open;
-                app.dir_menu_open = false;
-                app.hover_dir_item = None;
-                app.hover_dir_delete = None;
-                app.hover_dir_pick = false;
+                app.set_dir_menu(false);
             }
             Action::ComboPick(i) => {
                 app.fmt = ExportFormat::ALL[i];
                 app.combo_open = false;
             }
             Action::DirBox => {
-                app.dir_menu_open = !app.dir_menu_open;
+                let next = !app.dir_menu_open;
+                app.set_dir_menu(next);
                 app.combo_open = false;
-                app.hover_dir_item = None;
-                app.hover_dir_delete = None;
-                app.hover_dir_pick = false;
             }
             Action::DirPick(i) => {
                 if let Some(dir) = app.recent_dirs.get(i).cloned() {
                     app.remember_dir(dir);
                 }
-                app.dir_menu_open = false;
-                app.hover_dir_item = None;
-                app.hover_dir_delete = None;
-                app.hover_dir_pick = false;
+                app.set_dir_menu(false);
             }
             Action::DirDelete(i) => {
                 if i < app.recent_dirs.len() {
@@ -3049,10 +3258,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
                 app.hover_dir_pick = false;
             }
             Action::DirBrowse => {
-                app.dir_menu_open = false;
-                app.hover_dir_item = None;
-                app.hover_dir_delete = None;
-                app.hover_dir_pick = false;
+                app.set_dir_menu(false);
             }
             Action::Download => {
                 app.busy = true;
@@ -3079,7 +3285,7 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
             if let Some(dir) = pick_folder(hwnd) {
                 let mut app = app().lock().unwrap();
                 app.remember_dir(dir);
-                app.dir_menu_open = false;
+                app.set_dir_menu(false);
             }
         }
         Action::Download => {
@@ -3091,10 +3297,85 @@ unsafe fn on_click(hwnd: HWND, x: i32, y: i32) {
         _ => {}
     }
 
-    if app().lock().unwrap().bubble.is_some() {
-        SetTimer(hwnd, 2, 2200, None);
+    {
+        let mut app = app().lock().unwrap();
+        let (cw, ch) = client_size(hwnd);
+        let l = compute_layout(
+            cw,
+            ch,
+            app.frames.len(),
+            app.scroll,
+            app.combo_open,
+            app.dir_menu_open,
+            app.recent_dirs.len(),
+        );
+        app.layout = l.clone();
+        let need_dir_local = matches!(
+            action,
+            Action::DirBox | Action::DirPick(_) | Action::DirDelete(_) | Action::Combo | Action::ComboPick(_)
+        ) || app.dir_anim_active
+            || app.dir_menu_progress_at(anim_now()) > 0.0;
+        if need_dir_local {
+            let r = dir_ui_dirty_rect(&app, cw, ch);
+            InvalidateRect(hwnd, &r, 0);
+        }
+        match action {
+            Action::DirBox | Action::DirPick(_) | Action::DirDelete(_) => {
+                let r = dir_ui_dirty_rect(&app, cw, ch);
+                InvalidateRect(hwnd, &r, 0);
+            }
+            Action::Combo | Action::ComboPick(_) => {
+                let lo = compute_layout(
+                    cw,
+                    ch,
+                    app.frames.len(),
+                    app.scroll,
+                    true,
+                    app.dir_menu_open,
+                    app.recent_dirs.len(),
+                );
+                let mut r = l.combo;
+                for ir in &lo.combo_items {
+                    r.left = r.left.min(ir.left);
+                    r.top = r.top.min(ir.top);
+                    r.right = r.right.max(ir.right);
+                    r.bottom = r.bottom.max(ir.bottom);
+                }
+                r.left -= 36;
+                r.top -= 36;
+                r.right += 36;
+                r.bottom += 36;
+                InvalidateRect(hwnd, &r, 0);
+            }
+            Action::Card(_) => {
+                if let Some(cr) = rect_for_action(&l, action) {
+                    let pr = RECT { left: cr.left - 34, top: cr.top - 34, right: cr.right + 34, bottom: cr.bottom + 34 };
+                    InvalidateRect(hwnd, &pr, 0);
+                }
+                let mut dr = l.download;
+                dr.left -= 34;
+                dr.top -= 34;
+                dr.right += 34;
+                dr.bottom += 34;
+                InvalidateRect(hwnd, &dr, 0);
+            }
+            Action::SelectAll | Action::SelectNone => {
+                InvalidateRect(hwnd, &l.grid, 0);
+                let mut dr = l.download;
+                dr.left -= 34;
+                dr.top -= 34;
+                dr.right += 34;
+                dr.bottom += 34;
+                InvalidateRect(hwnd, &dr, 0);
+            }
+            _ => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        if app.bubble.is_some() {
+            SetTimer(hwnd, 2, 2200, None);
+        }
     }
-    InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -3126,8 +3407,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let need_timer = {
                 let mut app = app().lock().unwrap();
                 if app.press_action != Action::None && app.press_release.is_none() {
-                    app.press_from = app.press_scale(app.press_action);
-                    app.press_release = Some(Instant::now());
+                    app.press_from = app.press_scale_at(app.press_action, anim_now());
+                    app.press_release = Some(anim_now());
                     true
                 } else {
                     false
@@ -3143,6 +3424,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             // 按压阻尼反馈（active:scale）：仅改变绘制缩放，不改变原有点击触发时机与逻辑
             let mut started_press = false;
+            let mut pressed_act = Action::None;
             {
                 let mut app = app().lock().unwrap();
                 if app.busy {
@@ -3164,18 +3446,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             Action::Card(_) | Action::Zone => 0.02, // active:scale-[0.98]
                             _ => 0.04, // active:scale-[0.96]
                         };
-                        app.press_since = Instant::now();
+                        app.press_since = anim_now();
                         app.press_release = None;
                         started_press = true;
+                        pressed_act = action;
                     }
                 }
-            };
+            }
             if started_press {
                 SetTimer(hwnd, TIMER_HOVER, 16, None);
             }
             // 滚动条先消费点击；未命中再走常规控件/卡片逻辑
             if !on_scrollbar_down(hwnd, x, y) {
                 on_click(hwnd, x, y);
+            }
+            if started_press {
+                // 立即局部重绘按压反馈（只失效被按控件局部矩形，不全屏重绘）
+                let l_now = {
+                    let mut st = app().lock().unwrap();
+                    let (cw, ch) = client_size(hwnd);
+                    st.layout = compute_layout(
+                        cw,
+                        ch,
+                        st.frames.len(),
+                        st.scroll,
+                        st.combo_open,
+                        st.dir_menu_open,
+                        st.recent_dirs.len(),
+                    );
+                    st.layout.clone()
+                };
+                invalidate_actions(hwnd, &l_now, &[pressed_act]);
+                UpdateWindow(hwnd);
             }
             0
         }
@@ -3192,7 +3494,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
             let mut invalid_rects: Vec<RECT> = Vec::new();
-            let mut hover_pair: Option<(Action, Action, Layout)> = None;
+            let mut hover_pair: Option<(Action, Action, Action, Layout)> = None;
             let mut grid_dirty = false;
             {
                 let mut app = app().lock().unwrap();
@@ -3237,7 +3539,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if action != app.hover_action {
                     let prev = app.hover_action;
                     app.set_hover(action);
-                    hover_pair = Some((prev, action, l.clone()));
+                    let leave_now = app.leave_action;
+                    hover_pair = Some((prev, action, leave_now, l.clone()));
                     SetTimer(hwnd, TIMER_HOVER, 16, None);
                 }
                 // 滑块悬停高亮
@@ -3279,18 +3582,51 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     || h_dir_delete != app.hover_dir_delete
                     || h_dir_pick != app.hover_dir_pick
                 {
+                    let row_dirty_old = app.hover_dir_item.and_then(|i| l.dir_rows.get(i).copied());
+                    let del_row_old = app.hover_dir_delete.and_then(|i| l.dir_rows.get(i).copied());
+                    let old_pick_dirty = app.hover_dir_pick;
+                    let tip_old = if app.back.is_some() && !app.f_small.is_null() {
+                        dir_tip_rect_for(&app, cw, ch, app.dir_menu_open, &l)
+                    } else {
+                        None
+                    };
                     app.hover_dir_box = h_dir_box;
                     app.hover_dir_item = h_dir_item;
                     app.hover_dir_delete = h_dir_delete;
                     app.hover_dir_pick = h_dir_pick;
-                    // 覆盖目录框、任意宽度的上方 tooltip 及目录下拉面板区域
-                    let dir_area = RECT {
-                        left: l.grid.left - 20,
-                        top: if app.dir_menu_open { l.dir_panel.top - 40 } else { l.dir_box.top - 64 },
-                        right: l.grid.right + 20,
-                        bottom: l.dir_box.bottom + 20,
+                    let tip_new = if app.back.is_some() && !app.f_small.is_null() {
+                        dir_tip_rect_for(&app, cw, ch, app.dir_menu_open, &l)
+                    } else {
+                        None
                     };
-                    invalid_rects.push(dir_area);
+                    let pad = |mut r: RECT, p: i32| {
+                        r.left -= p; r.top -= p; r.right += p; r.bottom += p;
+                        r
+                    };
+                    if let Some(rr) = row_dirty_old { invalid_rects.push(pad(rr, 4)); }
+                    if let Some(rr) = del_row_old { invalid_rects.push(pad(rr, 4)); }
+                    if let Some(i) = h_dir_item {
+                        if let Some(rr) = l.dir_rows.get(i) {
+                            invalid_rects.push(pad(*rr, 4));
+                        }
+                    }
+                    if old_pick_dirty || h_dir_pick {
+                        invalid_rects.push(pad(l.dir_pick, 4));
+                    }
+                    if let Some(d) = h_dir_delete {
+                        if let Some(rr) = l.dir_rows.get(d) { invalid_rects.push(pad(*rr, 4)); }
+                    }
+                    if let Some(tr) = tip_old { invalid_rects.push(pad(tr, 26)); }
+                    if let Some(tr) = tip_new { invalid_rects.push(pad(tr, 26)); }
+                    if app.back.is_none() || app.f_small.is_null() {
+                        // 无法精确计算 tooltip 宽度时回退到目录局部条带
+                        invalid_rects.push(RECT {
+                            left: (l.dir_box.left - 140).max(0),
+                            top: (if l.dir_menu_open { l.dir_panel.top } else { l.dir_box.top } - 64).max(0),
+                            right: (l.dir_box.right + 40).min(cw),
+                            bottom: (l.dir_box.bottom + 20).min(ch),
+                        });
+                    }
                 }
             }
             for r in &invalid_rects {
@@ -3300,8 +3636,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let g = app().lock().unwrap().layout.grid;
                 InvalidateRect(hwnd, &g, 0);
             }
-            if let Some((prev, next, l)) = hover_pair {
-                invalidate_actions(hwnd, &l, &[prev, next]);
+            if let Some((prev, next, leave_now, l)) = hover_pair {
+                invalidate_actions(hwnd, &l, &[prev, next, leave_now]);
             }
             0
         }
@@ -3339,19 +3675,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 l_for_dir = app.layout.clone();
             }
             if other_dirty {
-                let r = RECT {
-                    left: l_for_dir.grid.left - 20,
-                    top: l_for_dir.dir_box.top - 64,
-                    right: l_for_dir.grid.right + 20,
-                    bottom: l_for_dir.dir_box.bottom + 20,
+                let (r, sb) = {
+                    let app = app().lock().unwrap();
+                    let (cw, ch) = client_size(hwnd);
+                    (dir_ui_dirty_rect(&app, cw, ch), l_for_dir.scrollbar)
                 };
-                let sb = l_for_dir.scrollbar;
                 InvalidateRect(hwnd, &r, 0);
                 InvalidateRect(hwnd, &sb, 0);
             }
             if invalidate_actions_list {
                 if let Some(l) = l_snap {
-                    invalidate_actions(hwnd, &l, &[prev_hover]);
+                    let leaves = {
+                        let app = app().lock().unwrap();
+                        let mut v = vec![prev_hover, app.leave_action];
+                        for e in &app.extra_leaves { v.push(e.0); }
+                        v
+                    };
+                    invalidate_actions(hwnd, &l, &leaves);
                 }
             }
             0
@@ -3432,14 +3772,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let changed = {
                     let mut app = app().lock().unwrap();
                     let was = app.dir_menu_open || app.combo_open;
-                    app.dir_menu_open = false;
+                    app.set_dir_menu(false);
                     app.combo_open = false;
-                    app.hover_dir_item = None;
-                    app.hover_dir_delete = None;
-                    app.hover_dir_pick = false;
                     was
                 };
                 if changed {
+                    SetTimer(hwnd, TIMER_HOVER, 16, None);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0
@@ -3461,43 +3799,97 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             } else if wp == TIMER_HOVER {
-                let (done, l_now, anim_actions) = {
+                let now = anim_now();
+                let (done, l_now, anim_actions, dir_rect) = {
                     let mut app = app().lock().unwrap();
-                    // 按压状态推进：左键松开（且至少按满 90ms 保留手感）或超时后进入回弹
+                    // 记录本帧开始时的 press_action：收尾清零的那一帧也必须重绘该按钮回弹到 1.0
+                    let pressing = app.press_action;
                     if app.press_action != Action::None {
                         match app.press_release {
                             None => {
-                                let held = app.press_since.elapsed().as_secs_f32();
+                                let held = now.saturating_duration_since(app.press_since).as_secs_f32();
                                 let lbtn_up = GetKeyState(VK_LBUTTON as i32) >= 0;
                                 if (lbtn_up && held >= 0.09) || held >= 1.2 {
-                                    app.press_from = app.press_scale(app.press_action);
-                                    app.press_release = Some(Instant::now());
+                                    app.press_from = app.press_scale_at(app.press_action, now);
+                                    app.press_release = Some(now);
                                 }
                             }
                             Some(t0) => {
-                                if t0.elapsed().as_secs_f32() >= 0.25 {
+                                if now.saturating_duration_since(t0).as_secs_f32() >= 0.25 {
                                     app.press_action = Action::None;
                                     app.press_release = None;
                                 }
                             }
                         }
                     }
-                    let leaving = app.leave_action;
+                    // 清理已到期的渐出项，其动作并入本帧最终重绘（精确画回 hover=0 初始色）
+                    let mut finished_leaves: Vec<Action> = Vec::new();
                     if app.leave_action != Action::None
-                        && app.leave_since.elapsed().as_secs_f32() >= 0.5
+                        && now.saturating_duration_since(app.leave_since).as_secs_f32() >= 0.5
                     {
+                        finished_leaves.push(app.leave_action);
                         app.leave_action = Action::None;
                     }
+                    let mut keep_leaves = Vec::new();
+                    for e in std::mem::take(&mut app.extra_leaves) {
+                        if now.saturating_duration_since(e.2).as_secs_f32() >= 0.5 {
+                            finished_leaves.push(e.0);
+                        } else {
+                            keep_leaves.push(e);
+                        }
+                    }
+                    app.extra_leaves = keep_leaves;
+
                     let hover_busy = (app.hover_action != Action::None
-                        && app.hover_since.elapsed().as_secs_f32() < 0.5)
-                        || app.leave_action != Action::None;
-                    let actions = [app.hover_action, leaving, app.press_action];
-                    (!(hover_busy || app.press_action != Action::None), app.layout.clone(), actions)
+                        && now.saturating_duration_since(app.hover_since).as_secs_f32() < 0.5)
+                        || app.leave_action != Action::None
+                        || !app.extra_leaves.is_empty();
+                    let mut actions = vec![app.hover_action, app.leave_action, pressing];
+                    for e in &app.extra_leaves {
+                        actions.push(e.0);
+                    }
+                    for a in finished_leaves {
+                        actions.push(a);
+                    }
+
+                    let (cw, ch) = client_size(hwnd);
+                    let mut dir_rect: Option<RECT> = None;
+                    if app.dir_anim_active {
+                        // 用当前最大高度覆盖动画全过程面板外框与目录框局部区域
+                        let pl = compute_layout(
+                            cw,
+                            ch,
+                            app.frames.len(),
+                            app.scroll,
+                            false,
+                            true,
+                            app.recent_dirs.len(),
+                        );
+                        dir_rect = Some(RECT {
+                            left: (pl.dir_panel.left - 32).max(0),
+                            top: (pl.dir_panel.top - 32).max(0),
+                            right: (pl.dir_box.right + 32).min(cw),
+                            bottom: (pl.dir_box.bottom + 32).min(ch),
+                        });
+                        if app.dir_menu_finished(now) {
+                            app.dir_anim_active = false;
+                        }
+                    }
+                    let dir_running = app.dir_anim_active;
+                    (
+                        !(hover_busy || app.press_action != Action::None || dir_running),
+                        app.layout.clone(),
+                        actions,
+                        dir_rect,
+                    )
                 };
                 if done {
                     KillTimer(hwnd, TIMER_HOVER);
                 }
                 invalidate_actions(hwnd, &l_now, &anim_actions);
+                if let Some(dr) = dir_rect {
+                    InvalidateRect(hwnd, &dr, 0);
+                }
             }
             0
         }
@@ -3864,6 +4256,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_draw_hotspots() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             use std::time::Duration;
             let hinst = GetModuleHandleW(std::ptr::null());
@@ -4083,10 +4476,619 @@ mod tests {
         }
     }
 
-    /// 差分渲染回归测试：多步局部重绘（按钮/卡片/目录框悬停、滚轮滚动）累积的后缓冲，
-    /// 必须与相同状态下的全量重绘逐像素一致（防止局部重绘残留、越界或与全量状态不一致）。
+    static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct TestClockGuard;
+
+    impl TestClockGuard {
+        fn new(start: Instant) -> Self {
+            TEST_ANIM_NOW.with(|c| c.set(Some(start)));
+            Self
+        }
+        fn advance_ms(&self, ms: u64) -> Instant {
+            TEST_ANIM_NOW.with(|c| {
+                let next = c.get().unwrap() + std::time::Duration::from_millis(ms);
+                c.set(Some(next));
+                next
+            })
+        }
+    }
+
+    impl Drop for TestClockGuard {
+        fn drop(&mut self) {
+            TEST_ANIM_NOW.with(|c| c.set(None));
+        }
+    }
+
+    unsafe fn ui_test_window(class: &str) -> HWND {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class_name = wide(class);
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW, lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0, cbWndExtra: 0, hInstance: hinst,
+            hIcon: std::ptr::null_mut(), hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(), lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0, class_name.as_ptr(), class_name.as_ptr(), WS_OVERLAPPEDWINDOW,
+            0, 0, 1240, 940, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        SetWindowPos(hwnd, std::ptr::null_mut(), 20, 20, 1240, 940, 0x0040);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        hwnd
+    }
+
+    unsafe fn seed_test_frames(n: usize) {
+        let mut st = app().lock().unwrap();
+        st.reset();
+        st.combo_open = false;
+        st.dir_menu_open = false;
+        st.dir_anim_from = 0.0;
+        st.dir_anim_active = false;
+        st.set_hover(Action::None);
+        st.leave_action = Action::None;
+        st.extra_leaves.clear();
+        st.press_action = Action::None;
+        st.press_release = None;
+        st.scroll = 0;
+        let (tw, th) = (200u32, 180u32);
+        for i in 0..n {
+            let mut bgra = Vec::with_capacity((tw * th * 4) as usize);
+            let col = [
+                (200u8.wrapping_add((i as u8).wrapping_mul(13))) % 230 + 20,
+                (120u8.wrapping_add((i as u8).wrapping_mul(29))) % 230 + 20,
+                (60u8.wrapping_add((i as u8).wrapping_mul(47))) % 230 + 20,
+            ];
+            for _ in 0..(tw * th) {
+                bgra.extend_from_slice(&[col[2], col[1], col[0], 255]);
+            }
+            st.frames.push(Frame {
+                no: i as u32 + 1,
+                delay_ms: 40,
+                w: tw,
+                h: th,
+                rgba: Arc::from(vec![0u8; (tw * th * 4) as usize]),
+                thumb: bgra,
+                tw,
+                th,
+                sel: false,
+            });
+        }
+        st.selected_count = 0;
+    }
+
+    unsafe fn capture_hdc_bits(src_dc: HDC, w: i32, h: i32) -> Vec<u8> {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let tmp_dc = CreateCompatibleDC(src_dc);
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(tmp_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let prev = SelectObject(tmp_dc, bmp as HGDIOBJ);
+        BitBlt(tmp_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
+        let slice = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+        SelectObject(tmp_dc, prev);
+        DeleteObject(bmp);
+        DeleteDC(tmp_dc);
+        slice
+    }
+
+    unsafe fn capture_screen(hwnd: HWND) -> Vec<u8> {
+        let (cw, ch) = client_size(hwnd);
+        let dc = GetDC(hwnd);
+        let v = capture_hdc_bits(dc, cw, ch);
+        ReleaseDC(hwnd, dc);
+        v
+    }
+
+    fn pixel_diff_count(a: &[u8], b: &[u8], w: i32, h: i32) -> (usize, (i32, i32, i32, i32)) {
+        let mut n = 0usize;
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                let d = (a[o] as i32 - b[o] as i32).abs()
+                    .max((a[o + 1] as i32 - b[o + 1] as i32).abs())
+                    .max((a[o + 2] as i32 - b[o + 2] as i32).abs());
+                if d > 0 {
+                    n += 1;
+                    x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
+                }
+            }
+        }
+        (n, (x0, y0, x1, y1))
+    }
+
+    /// 归纳法逐步核验：局部重绘后 screen == mdc == 当前冻结时钟下的全量参考图；随后留下全量结果作为下一步初值。
+    unsafe fn assert_step_matches_full(hwnd: HWND, ctx: &str) {
+        UpdateWindow(hwnd);
+        let (cw, ch) = client_size(hwnd);
+        let scr = capture_screen(hwnd);
+        let mdc = {
+            let st = app().lock().unwrap();
+            capture_hdc_bits(st.back.as_ref().unwrap().dc(), cw, ch)
+        };
+        let (ms_diff, ms_box) = pixel_diff_count(&scr, &mdc, cw, ch);
+        assert_eq!(ms_diff, 0, "[{ctx}] 屏幕像素与后缓冲 mdc 不一致: diff={ms_diff} bbox={ms_box:?}");
+
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        UpdateWindow(hwnd);
+        let full_scr = capture_screen(hwnd);
+        let (diff, bbox) = pixel_diff_count(&scr, &full_scr, cw, ch);
+        assert_eq!(diff, 0, "[{ctx}] 局部重绘屏幕结果与全量重绘不一致: diff={diff} bbox={bbox:?}");
+    }
+
+    fn btn_sample_points(l: &Layout) -> Vec<(i32, i32)> {
+        let mut pts = Vec::new();
+        for r in [&l.select_all, &l.select_none, &l.combo, &l.download, &l.zip, &l.dir_box] {
+            let cy = (r.top + r.bottom) / 2;
+            pts.push((r.left + 8, cy));
+            pts.push((r.right - 8, cy));
+            pts.push((r.left + 10, r.top + 6));
+            pts.push((r.right - 10, r.bottom - 6));
+        }
+        pts
+    }
+
+    #[test]
+    fn hover_leave_fast_sweep_restores_exact_pixels() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let clock = TestClockGuard::new(Instant::now());
+            let hwnd = ui_test_window("WapngHoverExactTest");
+            seed_test_frames(36);
+            {
+                let mut st = app().lock().unwrap();
+                st.hover_action = Action::None;
+                st.leave_action = Action::None;
+                st.extra_leaves.clear();
+                st.press_action = Action::None;
+                st.press_release = None;
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            assert_step_matches_full(hwnd, "initial");
+            let (cw, _ch) = client_size(hwnd);
+            let l0 = app().lock().unwrap().layout.clone();
+            let pts = btn_sample_points(&l0);
+            let base_scr = capture_screen(hwnd);
+            let base_colors: Vec<u32> = pts.iter().map(|&(x, y)| {
+                let o = ((y * cw + x) * 4) as usize;
+                u32::from_le_bytes([base_scr[o], base_scr[o + 1], base_scr[o + 2], 0])
+            }).collect();
+
+            // 1) 高频快速扫过多个按钮（每 16ms 换一个目标，单槽 leave_action 会被反复覆盖）
+            let sweep = [
+                Action::SelectAll, Action::SelectNone, Action::Combo, Action::Download,
+                Action::Zip, Action::Combo, Action::SelectAll, Action::Download,
+                Action::SelectNone, Action::Zip, Action::Combo, Action::SelectAll,
+            ];
+            for round in 0..3 {
+                for (i, &target) in sweep.iter().enumerate() {
+                    clock.advance_ms(16);
+                    let (x, y) = {
+                        let st = app().lock().unwrap();
+                        let r = rect_for_action(&st.layout, target).unwrap();
+                        ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+                    };
+                    SendMessageW(hwnd, WM_MOUSEMOVE, 0, (((y as i64) << 16) | (x as i64)) as LPARAM);
+                    SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                    // 每几步直接追加一次相邻按钮与空白区移动而不立即 UpdateWindow，制造多矩形非矩形失效区
+                    if i % 3 == 2 {
+                        let (nx, ny) = (x + 30, y + 90);
+                        SendMessageW(hwnd, WM_MOUSEMOVE, 0, (((ny as i64) << 16) | (nx as i64)) as LPARAM);
+                    }
+                    assert_step_matches_full(hwnd, &format!("sweep round={round} i={i} target={target:?}"));
+                }
+            }
+
+            // 2) 移入按钮后立刻移出窗口（leave_action 尚处于渐出起始阶段）
+            for _ in 0..4 {
+                let (x, y) = {
+                    let st = app().lock().unwrap();
+                    let r = st.layout.download;
+                    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+                };
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, (((y as i64) << 16) | (x as i64)) as LPARAM);
+                clock.advance_ms(24);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                assert_step_matches_full(hwnd, "re-enter hover");
+                // 移到非按钮区域再立刻 WM_MOUSELEAVE
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, (((350i64) << 16) | (20i64)) as LPARAM);
+                SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                assert_step_matches_full(hwnd, "fast leave");
+            }
+
+            // 3) 推进 600ms 让所有过渡走完，检查所有按钮颜色精确回到初始值、动画状态清空
+            for _ in 0..40 {
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                UpdateWindow(hwnd);
+            }
+            assert_step_matches_full(hwnd, "settled final");
+            let final_scr = capture_screen(hwnd);
+            for (i, &(x, y)) in pts.iter().enumerate() {
+                let o = ((y * cw + x) * 4) as usize;
+                let c = u32::from_le_bytes([final_scr[o], final_scr[o + 1], final_scr[o + 2], 0]);
+                let exp = base_colors[i];
+                assert_eq!(c, exp, "按钮采样点 ({x},{y}) 未恢复初始底色: got {c:#x}, expected {exp:#x}");
+            }
+            {
+                let st = app().lock().unwrap();
+                assert_eq!(st.hover_action, Action::None);
+                assert_eq!(st.leave_action, Action::None);
+                assert!(st.extra_leaves.is_empty());
+                assert_eq!(st.press_action, Action::None);
+            }
+            KillTimer(hwnd, TIMER_HOVER);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn dir_menu_press_and_expand_collapse_animation() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let clock = TestClockGuard::new(Instant::now());
+            let hwnd = ui_test_window("WapngDirMenuAnimTest");
+            let orig_dirs = app().lock().unwrap().recent_dirs.clone();
+            seed_test_frames(48);
+            {
+                let mut st = app().lock().unwrap();
+                st.recent_dirs = vec![
+                    PathBuf::from("C:\\Users\\Madlife\\Pictures\\Export_A"),
+                    PathBuf::from("D:\\Projects\\webp-frames\\Output_Dir_B"),
+                    PathBuf::from("C:\\Temp\\PNG"),
+                    PathBuf::from("E:\\Archive\\2026\\Selected\\Frames\\VeryLongExportFolderName"),
+                ];
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            assert_step_matches_full(hwnd, "initial");
+            let closed_layout = app().lock().unwrap().layout.clone();
+            let dir_box = closed_layout.dir_box;
+            let (bx, by) = ((dir_box.left + dir_box.right) / 2, (dir_box.top + dir_box.bottom) / 2);
+            let lp = (((by as i64) & 0xFFFF) << 16) | ((bx as i64) & 0xFFFF);
+
+            // 移到目录框并悬停稳定（开启路径 tooltip）
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp as LPARAM);
+            clock.advance_ms(600);
+            SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+            assert_step_matches_full(hwnd, "hover dir_box");
+
+            // 逐帧驱动一次完整打开，检查按压即时响应与展开动画终态
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+            {
+                let st = app().lock().unwrap();
+                assert_eq!(st.press_action, Action::DirBox, "按下目录框应立即进入按压状态");
+                assert!(st.dir_menu_open, "点击目录框应立即切换菜单打开逻辑状态");
+            }
+            assert_step_matches_full(hwnd, "dir_box ldown immediate");
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+            for f in 1..=26 {
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                assert_step_matches_full(hwnd, &format!("open expand frame {f}"));
+            }
+            {
+                let st = app().lock().unwrap();
+                assert!(st.dir_menu_open);
+                assert!(!st.dir_anim_active, "展开动画结束后 active 标志应清零");
+                assert!((st.dir_menu_progress_at(anim_now()) - 1.0).abs() < 1e-6);
+                assert_eq!(st.press_action, Action::None, "按压结束后 press_action 应清空");
+                assert!((st.press_scale_at(Action::DirBox, anim_now()) - 1.0).abs() < 1e-6);
+                // 动画结束后几何位置/尺寸与静态打开 layout 完全一致
+                let l_static = compute_layout(
+                    1224, 901, st.frames.len(), st.scroll, false, true, st.recent_dirs.len(),
+                );
+                assert_eq!(st.layout.dir_panel.left, l_static.dir_panel.left);
+                assert_eq!(st.layout.dir_panel.top, l_static.dir_panel.top);
+                assert_eq!(st.layout.dir_panel.right, l_static.dir_panel.right);
+                assert_eq!(st.layout.dir_panel.bottom, l_static.dir_panel.bottom);
+                // 命中测试语义保持：菜单打开时点击面板区域命中原有动作
+                let row0 = l_static.dir_rows[0];
+                assert_eq!(hit_action(&st.layout, row0.left + 30, (row0.top + row0.bottom) / 2), Action::DirPick(0));
+            }
+
+            // 收起动画（点击目录框关闭）+ 快速连续打断序列
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+            for f in 0..40 {
+                clock.advance_ms(32);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                assert_step_matches_full(hwnd, &format!("interrupt/collapse frame {f}"));
+                let is_open = app().lock().unwrap().dir_menu_open;
+                if (f == 1 || f == 3) && !is_open {
+                    // 收起中途再次点击打开
+                    SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+                    SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+                    assert_step_matches_full(hwnd, &format!("re-open interrupt at frame {f}"));
+                } else if f == 5 && is_open {
+                    // 再次点击关闭（重复快速点击）
+                    SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+                    SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+                    assert_step_matches_full(hwnd, "re-close interrupt at f=5");
+                }
+            }
+
+            // 最终收起稳定：菜单关闭、几何与样式完全回到未打开基准、无动画残留
+            for _ in 0..30 {
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                UpdateWindow(hwnd);
+            }
+            assert_step_matches_full(hwnd, "closed settled");
+            {
+                let st = app().lock().unwrap();
+                assert!(!st.dir_menu_open);
+                assert!(!st.dir_anim_active);
+                assert!((st.dir_menu_progress_at(anim_now())).abs() < 1e-6);
+                // 关闭且动画结束后，目录面板区域命中语义与未打开一致（不误拦卡片点击）
+                let l_closed = compute_layout(1224, 901, st.frames.len(), st.scroll, false, false, st.recent_dirs.len());
+                let mid_panel_y = (l_closed.dir_box.top - 40).max(l_closed.grid.top + 5);
+                let expected_hit = hit_action(&l_closed, st.layout.dir_box.left + 40, mid_panel_y);
+                assert_eq!(hit_action(&st.layout, st.layout.dir_box.left + 40, mid_panel_y), expected_hit);
+            }
+            // Escape 关闭（鼠标静止不动，验证定时器被正确启动并完整收起）
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp as LPARAM);
+            clock.advance_ms(600);
+            SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+            for _ in 0..16 {
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+            }
+            SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as WPARAM, 0);
+            for f in 0..14 {
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                assert_step_matches_full(hwnd, &format!("escape close frame {f}"));
+            }
+            assert!(!app().lock().unwrap().dir_menu_open);
+            assert!(!app().lock().unwrap().dir_anim_active);
+
+            // 再次打开后在菜单行文本 / 删除按钮 / 目录框之间连续移动悬停（不点击写盘按钮）
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+            clock.advance_ms(200);
+            SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+            assert_step_matches_full(hwnd, "reopened before row hover");
+            for step in 0..24 {
+                let (mx, my) = {
+                    let st = app().lock().unwrap();
+                    match step % 4 {
+                        0 => {
+                            let r = st.layout.dir_rows[step % st.layout.dir_rows.len()];
+                            (r.left + 60, (r.top + r.bottom) / 2)
+                        }
+                        1 => {
+                            let r = st.layout.dir_deletes[(step / 4) % st.layout.dir_deletes.len()];
+                            ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+                        }
+                        2 => {
+                            let r = st.layout.dir_box;
+                            (r.left + 80, (r.top + r.bottom) / 2)
+                        }
+                        _ => (bx, by),
+                    }
+                };
+                SendMessageW(hwnd, WM_MOUSEMOVE, 0, (((my as i64) << 16) | (mx as i64)) as LPARAM);
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                assert_step_matches_full(hwnd, &format!("menu row hover sweep step={step}"));
+            }
+
+            // 10 次密集连续点击目录框（间隔 16~48ms，无停顿连续打断开合），全程逐帧零像素差
+            for c in 0..10 {
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+                assert_step_matches_full(hwnd, &format!("rapid click down {c}"));
+                let delay = 16 + (c as u64 % 3) * 16;
+                for t in (16..=delay).step_by(16) {
+                    clock.advance_ms(t);
+                    SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                    assert_step_matches_full(hwnd, &format!("rapid click {c} tick +{t}ms"));
+                }
+            }
+            for _ in 0..40 {
+                clock.advance_ms(16);
+                SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+            }
+            assert_step_matches_full(hwnd, "after 10 rapid clicks settled");
+
+            // 鼠标移出后按钮与目录框底色均恢复初始未悬停色
+            SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+            clock.advance_ms(600);
+            SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+            assert_step_matches_full(hwnd, "leave after close");
+            let final_scr = capture_screen(hwnd);
+            let (cw, _ch) = client_size(hwnd);
+            {
+                let mut st = app().lock().unwrap();
+                st.hover_action = Action::None;
+                st.leave_action = Action::None;
+                st.extra_leaves.clear();
+                st.press_action = Action::None;
+                st.press_release = None;
+            }
+            let base_init = {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                UpdateWindow(hwnd);
+                capture_screen(hwnd)
+            };
+            let (init_diff, _) = pixel_diff_count(&final_scr, &base_init, cw, client_size(hwnd).1);
+            assert_eq!(init_diff, 0, "关闭菜单并移开鼠标后画面未精确回到初始未悬停状态");
+
+            {
+                let mut st = app().lock().unwrap();
+                st.recent_dirs = orig_dirs;
+                st.set_dir_menu(false);
+                st.dir_anim_active = false;
+                st.dir_anim_from = 0.0;
+            }
+            KillTimer(hwnd, TIMER_HOVER);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    /// 连续多步局部重绘（全程不重置后缓冲）累积后的屏幕像素，必须与同状态全量重绘一致。
+    #[test]
+    fn no_reset_accumulated_partial_matches_full() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let hwnd = ui_test_window("WapngNoResetAccumTest");
+            // 固定种子生成确定性交互序列（仅使用不写盘的内存安全动作）
+            let steps: Vec<(u64, u32, i32, i32)> = {
+                seed_test_frames(40);
+                let mut seed: u64 = 0x9e3779b97f4a7c15;
+                let mut v = Vec::new();
+                for i in 0..180 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let kind = ((seed >> 32) % 10) as u32;
+                    let dt = 8 + ((seed >> 40) % 48) as u64;
+                    let (x, y) = {
+                        let st = app().lock().unwrap();
+                        let l = &st.layout;
+                        let pool = [
+                            l.select_all, l.select_none, l.combo, l.download, l.zip, l.dir_box, l.clear,
+                        ];
+                        match kind {
+                            0..=3 => {
+                                let r = pool[((seed >> 48) as usize) % pool.len()];
+                                ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+                            }
+                            4 => (l.dir_box.left + 30 + (i % 6) as i32 * 50, l.dir_box.top - 20),
+                            5 => {
+                                let r = l.card_rect((i % l.card_count.max(1)) as usize);
+                                (r.left + 40, r.top + 30)
+                            }
+                            6 => {
+                                if st.dir_menu_open && !l.dir_rows.is_empty() {
+                                    let r = l.dir_rows[i % l.dir_rows.len()];
+                                    (r.left + 40, (r.top + r.bottom) / 2)
+                                } else {
+                                    (l.dir_box.left + 60, l.dir_box.top + 10)
+                                }
+                            }
+                            _ => (l.grid.left + 15, l.zone.top + 40),
+                        }
+                    };
+                    v.push((dt, kind, x, y));
+                }
+                v
+            };
+
+            let run_prefix = |count: usize| -> (usize, (i32, i32, i32, i32)) {
+                let base_t = Instant::now();
+                {
+                    let mut st = app().lock().unwrap();
+                    st.dir_menu_open = false;
+                    st.dir_anim_from = 0.0;
+                    st.dir_anim_active = false;
+                    st.combo_open = false;
+                    st.scroll = 0;
+                    st.set_hover(Action::None);
+                    st.leave_action = Action::None;
+                    st.extra_leaves.clear();
+                    st.press_action = Action::None;
+                    st.press_release = None;
+                }
+                let clock = TestClockGuard::new(base_t);
+                seed_test_frames(40);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                UpdateWindow(hwnd);
+
+                for &(dt, kind, x, y) in steps.iter().take(count) {
+                    clock.advance_ms(dt);
+                    let lp = (((y as i64) & 0xFFFF) << 16) | ((x as i64) & 0xFFFF);
+                    match kind {
+                        0..=6 => {
+                            SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp as LPARAM);
+                            SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                        }
+                        7 => {
+                            SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp as LPARAM);
+                            let is_safe = {
+                                let st = app().lock().unwrap();
+                                matches!(hit_action(&st.layout, x, y), Action::DirBox | Action::SelectAll | Action::SelectNone)
+                            };
+                            if is_safe {
+                                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp as LPARAM);
+                                SendMessageW(hwnd, WM_LBUTTONUP, 0, lp as LPARAM);
+                            } else {
+                                SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+                            }
+                        }
+                        _ => {
+                            SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+                            SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                        }
+                    }
+                    UpdateWindow(hwnd);
+                }
+                // 推进 640ms 让全部过渡进入饱和终态（此后插值不再随时间变化）
+                for _ in 0..40 {
+                    clock.advance_ms(16);
+                    SendMessageW(hwnd, WM_TIMER, TIMER_HOVER as WPARAM, 0);
+                    UpdateWindow(hwnd);
+                }
+
+                let (cw, ch) = client_size(hwnd);
+                let part_scr = capture_screen(hwnd);
+                let part_mdc = {
+                    let st = app().lock().unwrap();
+                    capture_hdc_bits(st.back.as_ref().unwrap().dc(), cw, ch)
+                };
+                drop(clock);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                UpdateWindow(hwnd);
+                let full_scr = capture_screen(hwnd);
+
+                let (n1, _) = pixel_diff_count(&part_scr, &part_mdc, cw, ch);
+                let (n2, b2) = pixel_diff_count(&part_scr, &full_scr, cw, ch);
+                (n1 + n2, b2)
+            };
+
+            let (total_bad, tb) = run_prefix(steps.len());
+            let mut info = format!("full run bad={total_bad} bbox={tb:?}");
+            if total_bad > 0 {
+                let (mut lo, mut hi) = (0usize, steps.len());
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let (b, _) = run_prefix(mid);
+                    if b > 0 { hi = mid; } else { lo = mid + 1; }
+                }
+                info = format!("{info}; first failing prefix={lo}/{} last_step={:?}", steps.len(), steps[lo.saturating_sub(1)]);
+            }
+            {
+                let mut st = app().lock().unwrap();
+                st.dir_menu_open = false;
+                st.dir_anim_active = false;
+                st.dir_anim_from = 0.0;
+                st.hover_action = Action::None;
+                st.leave_action = Action::None;
+                st.extra_leaves.clear();
+                st.press_action = Action::None;
+                st.press_release = None;
+            }
+            KillTimer(hwnd, TIMER_HOVER);
+            DestroyWindow(hwnd);
+            assert_eq!(total_bad, 0, "不重置后缓冲的多步局部重绘累积结果与全量不一致: {info}");
+        }
+    }
+
     #[test]
     fn localized_repaint_matches_full_repaint() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe fn capture_dib(back_dc: HDC, w: i32, h: i32) -> Vec<u8> {
             let mut bmi: BITMAPINFO = std::mem::zeroed();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
