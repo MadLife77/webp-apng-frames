@@ -986,7 +986,8 @@ unsafe fn shadow_template_dc() -> Option<HDC> {
 }
 
 /// 柔和下投影：近似 shadow-[0_4px_12px_rgba(0,0,0,0.08)]，预乘九宫格快速合成。
-unsafe fn soft_shadow(hdc: HDC, r: &RECT, radius: i32, strength: f32) {
+unsafe fn soft_shadow(hdc: HDC, r: &RECT, radius: i32, strength: f32, clip: &RECT) {
+    let _clip_guard = GdiClipGuard::new(hdc, clip);
     if strength <= 0.01 || active_gfx().is_none() {
         return;
     }
@@ -1170,6 +1171,7 @@ unsafe fn text(
     let Ok(_font) = gdi::SelectedFont::new(hdc, font as HGDIOBJ) else {
         return;
     };
+    let _clip_guard = GdiClipGuard::new(hdc, &intersect_rects(r, &current_gdi_clip()));
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, color);
     let mut flags = DT_SINGLELINE | DT_NOPREFIX;
@@ -1310,6 +1312,58 @@ fn make_thumb(rgba: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     (tw, th, out)
 }
 
+/// 纯 Rust 矩形求交（空交集返回 0 宽高矩形）。
+fn intersect_rects(a: &RECT, b: &RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
+// GDI 绝对裁剪守卫：GDI+ 绘制到 HDC 时会改写 HDC 的 GDI ClipRgn（局部重绘实测会被改成全屏），
+// 因此所有 GDI 绘制（位图、AlphaBlend 阴影）必须自带 SaveDC + 绝对裁剪(RGN_COPY) + RestoreDC，
+// 不能依赖外部 IntersectClipRect 在 GDI+ 调用后仍然生效。
+thread_local! {
+    static CURRENT_GDI_CLIP: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 32767, bottom: 32767 }) };
+}
+
+fn set_current_gdi_clip(r: &RECT) {
+    CURRENT_GDI_CLIP.with(|c| c.set(*r));
+}
+
+fn current_gdi_clip() -> RECT {
+    CURRENT_GDI_CLIP.with(|c| c.get())
+}
+
+struct GdiClipGuard(HDC, i32);
+
+impl GdiClipGuard {
+    unsafe fn new(hdc: HDC, r: &RECT) -> Self {
+        let saved = SaveDC(hdc);
+        let box_r = if r.right > r.left && r.bottom > r.top {
+            *r
+        } else {
+            RECT { left: 0, top: 0, right: 0, bottom: 0 }
+        };
+        let rgn = CreateRectRgn(box_r.left, box_r.top, box_r.right, box_r.bottom);
+        if !rgn.is_null() {
+            ExtSelectClipRgn(hdc, rgn, RGN_COPY);
+            DeleteObject(rgn);
+        }
+        Self(hdc, saved)
+    }
+}
+
+impl Drop for GdiClipGuard {
+    fn drop(&mut self) {
+        if self.1 != 0 {
+            unsafe { RestoreDC(self.0, self.1); }
+        }
+    }
+}
+
 /// 在缩略图内衬圆角区域内绘制位图，支持悬停 scale-105 放大而不越界。
 unsafe fn draw_bitmap(
     hdc: HDC,
@@ -1322,9 +1376,11 @@ unsafe fn draw_bitmap(
     th: u32,
     bgra: &[u8],
 ) {
-    if bgra.is_empty() || tw == 0 || th == 0 || dw <= 0 || dh <= 0 {
+    if bgra.is_empty() || tw == 0 || th == 0 || dw <= 0 || dh <= 0 || clip.right <= clip.left || clip.bottom <= clip.top {
         return;
     }
+    // 自带绝对裁剪：防止 GDI+ 覆盖 HDC ClipRgn 后位图越界画出卡片/网格/dirty
+    let _clip = GdiClipGuard::new(hdc, clip);
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bi.bmiHeader.biWidth = tw as i32;
@@ -1332,63 +1388,27 @@ unsafe fn draw_bitmap(
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    // 1:1 快路径：缩略图居中于卡片留白内不越界，无需 SaveDC/Region/HALFTONE
+    // 1:1 快路径：无需缩放与 HALFTONE，直接 COLORONCOLOR 块拷贝
     if dw == tw as i32 && dh == th as i32 {
         SetStretchBltMode(hdc, COLORONCOLOR);
         StretchDIBits(
-            hdc,
-            x,
-            y,
-            dw,
-            dh,
-            0,
-            0,
-            tw as i32,
-            th as i32,
-            bgra.as_ptr() as *const c_void,
-            &bi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
+            hdc, x, y, dw, dh, 0, 0, tw as i32, th as i32,
+            bgra.as_ptr() as *const c_void, &bi, DIB_RGB_COLORS, SRCCOPY,
         );
         return;
     }
-    // 缩放路径（仅悬停/动画中的极少数卡片）：圆角内裁剪防越界
-    let saved = SaveDC(hdc);
+    // 缩放路径（悬停/动画中的卡片）：在 clip 基础上再叠加圆角内裁剪
     let rgn = CreateRoundRectRgn(clip.left, clip.top, clip.right, clip.bottom, 24, 24);
     if !rgn.is_null() {
         ExtSelectClipRgn(hdc, rgn, RGN_AND);
         DeleteObject(rgn);
     }
-    // HALFTONE 模式要求 DC 里选中一个画刷（白底匹配缩略图铺白），用 RAII 守卫保证逆序还原。
     SetStretchBltMode(hdc, HALFTONE);
     SetBrushOrgEx(hdc, x, y, std::ptr::null_mut());
-    let draw = || {
-        StretchDIBits(
-            hdc,
-            x,
-            y,
-            dw,
-            dh,
-            0,
-            0,
-            tw as i32,
-            th as i32,
-            bgra.as_ptr() as *const c_void,
-            &bi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-    };
-    match cached_brush(C_CARD) {
-        Some(wb) => match gdi::Selected::new_borrowed(hdc, wb) {
-            Ok(_b) => draw(),
-            Err(()) => draw(),
-        },
-        None => draw(),
-    }
-    if saved != 0 {
-        RestoreDC(hdc, saved);
-    }
+    StretchDIBits(
+        hdc, x, y, dw, dh, 0, 0, tw as i32, th as i32,
+        bgra.as_ptr() as *const c_void, &bi, DIB_RGB_COLORS, SRCCOPY,
+    );
 }
 
 // ---------------------------------------------------------------- 载入
@@ -2125,11 +2145,13 @@ unsafe fn paint(hwnd: HWND) {
                 || r.top - pad > dirty.bottom)
         };
 
+        let mut cur_clip = dirty;
+        set_current_gdi_clip(&cur_clip);
         // ---- 上传区（白底圆角大卡片 + 柔和投影，悬停/拖入淡蓝高亮，active 缩放 0.98）
         if near(&l.zone, 32) {
         let zone_hv = if app.drag_over { 1.0 } else { hv_of(Action::Zone) };
         let zone_r = scale_rect(&l.zone, sc_of(Action::Zone));
-        soft_shadow(mdc, &zone_r, R_ZONE, 0.9 + 0.4 * zone_hv);
+        soft_shadow(mdc, &zone_r, R_ZONE, 0.9 + 0.4 * zone_hv, &cur_clip);
         round_fill(mdc, &zone_r, R_ZONE, mix_color(C_CARD, C_BLUE_BG, zone_hv * 0.7));
         round_stroke(
             mdc,
@@ -2281,20 +2303,20 @@ unsafe fn paint(hwnd: HWND) {
 
         // ---- 次级白胶囊按钮（圆角胶囊 + 整片悬停加深 + active:scale 0.96）
         if near(&l.clear, 32) {
-            button(mdc, app.f_body, &l.clear, "清空", false, hv_of(Action::Clear), sc_of(Action::Clear));
+            button(mdc, app.f_body, &l.clear, "清空", false, hv_of(Action::Clear), sc_of(Action::Clear), &cur_clip);
         }
         if near(&l.select_all, 32) {
-            button(mdc, app.f_body, &l.select_all, "全选", false, hv_of(Action::SelectAll), sc_of(Action::SelectAll));
+            button(mdc, app.f_body, &l.select_all, "全选", false, hv_of(Action::SelectAll), sc_of(Action::SelectAll), &cur_clip);
         }
         if near(&l.select_none, 32) {
-            button(mdc, app.f_body, &l.select_none, "取消", false, hv_of(Action::SelectNone), sc_of(Action::SelectNone));
+            button(mdc, app.f_body, &l.select_none, "取消", false, hv_of(Action::SelectNone), sc_of(Action::SelectNone), &cur_clip);
         }
 
         // 导出格式下拉
         if near(&l.combo, 32) {
             let combo_hv = hv_of(Action::Combo);
             let cr_box = scale_rect(&l.combo, sc_of(Action::Combo));
-            soft_shadow(mdc, &cr_box, R_BTN, 0.45);
+            soft_shadow(mdc, &cr_box, R_BTN, 0.45, &cur_clip);
             round_fill(mdc, &cr_box, R_BTN, mix_color(C_CARD, C_CARD_HOVER, combo_hv));
             if app.combo_open {
                 round_stroke(mdc, &cr_box, R_BTN, C_BLUE, 1.2, false);
@@ -2327,6 +2349,7 @@ unsafe fn paint(hwnd: HWND) {
                 true,
                 hv_of(Action::Download),
                 sc_of(Action::Download),
+                &cur_clip,
             );
         }
         if near(&l.zip, 32) {
@@ -2338,6 +2361,7 @@ unsafe fn paint(hwnd: HWND) {
                 false,
                 hv_of(Action::Zip),
                 sc_of(Action::Zip),
+                &cur_clip,
             );
         }
 
@@ -2350,6 +2374,8 @@ unsafe fn paint(hwnd: HWND) {
             false
         };
         if near(&l.grid, 0) {
+        cur_clip = intersect_rects(&dirty, &l.grid);
+        set_current_gdi_clip(&cur_clip);
         IntersectClipRect(mdc, l.grid.left, l.grid.top, l.grid.right, l.grid.bottom);
         if let Some(g) = active_gfx() {
             GdipSetClipRectI(
@@ -2406,8 +2432,8 @@ unsafe fn paint(hwnd: HWND) {
             let card = scale_rect(&card, sc_of(Action::Card(i)));
             let card = &card;
 
-            // 卡片：白底 rounded-2xl + 轻阴影（无边框感），选中用 1.5px Apple 蓝细环提示
-            soft_shadow(mdc, card, R_CARD, 0.85 + 0.55 * card_hv);
+            // 卡片：白底 rounded-2xl + 轻阴影，选中用 1.5px Apple 蓝细环提示
+            soft_shadow(mdc, card, R_CARD, 0.85 + 0.55 * card_hv, &cur_clip);
             round_fill(mdc, card, R_CARD, C_CARD);
             if sel {
                 round_stroke(mdc, card, R_CARD, C_BLUE, 1.5, false);
@@ -2427,7 +2453,8 @@ unsafe fn paint(hwnd: HWND) {
             let dh = ((f.th as f32) * z).round() as i32;
             let ix = (thumb_area.left + thumb_area.right - dw) / 2;
             let iy = (thumb_area.top + thumb_area.bottom - dh) / 2;
-            draw_bitmap(mdc, &thumb_area, ix, iy, dw, dh, f.tw, f.th, &f.thumb);
+            let thumb_clip = intersect_rects(&intersect_rects(&thumb_area, &l.grid), &dirty);
+            draw_bitmap(mdc, &thumb_clip, ix, iy, dw, dh, f.tw, f.th, &f.thumb);
 
             // 勾选框：右上角圆角小方块（选中 Apple 蓝实心 + 白对勾）
             let cb = RECT {
@@ -2470,12 +2497,12 @@ unsafe fn paint(hwnd: HWND) {
         }
 
         }
+        cur_clip = dirty;
+        set_current_gdi_clip(&cur_clip);
         // 恢复网格绘制前的裁剪与状态（保留外层 dirty 裁剪）
         RestoreDC(mdc, grid_saved_dc);
         if has_g_state {
-            if let Some(g) = active_gfx() {
-                GdipRestoreGraphics(g, g_state);
-            }
+            if let Some(g) = active_gfx() { GdipRestoreGraphics(g, g_state); }
         }
 
         // ---- 右侧纵向滚动条（仅内容溢出时显示）
@@ -2494,7 +2521,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: l.combo.right + 4,
                 bottom: l.combo_items[l.combo_items.len() - 1].bottom + 6,
             };
-            soft_shadow(mdc, &panel, 14, 1.2);
+            soft_shadow(mdc, &panel, 14, 1.2, &cur_clip);
             round_fill(mdc, &panel, 14, C_CARD);
 
             for (i, r) in l.combo_items.iter().enumerate() {
@@ -2541,7 +2568,7 @@ unsafe fn paint(hwnd: HWND) {
         text(mdc, app.f_small, "导出目录：", &label_rect, C_MUTED, false, true);
 
         let box_hv = if app.dir_menu_open { 1.0 } else { hv_of(Action::DirBox) };
-        soft_shadow(mdc, &dir_scaled, R_BTN, 0.45);
+        soft_shadow(mdc, &dir_scaled, R_BTN, 0.45, &cur_clip);
         round_fill(mdc, &dir_scaled, R_BTN, mix_color(C_CARD, C_CARD_HOVER, box_hv));
         let out_text = app.out_dir.display().to_string();
         let out_shown = ellipsize_path(mdc, app.f_small, &out_text, DIR_PATH_W);
@@ -2565,7 +2592,7 @@ unsafe fn paint(hwnd: HWND) {
 
         if app.dir_menu_open {
             let panel = l.dir_panel;
-            soft_shadow(mdc, &panel, 14, 1.2);
+            soft_shadow(mdc, &panel, 14, 1.2, &cur_clip);
             round_fill(mdc, &panel, 14, C_CARD);
 
             for i in 0..l.dir_rows.len() {
@@ -2645,7 +2672,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: tx + tw,
                 bottom: ty + 28,
             };
-            soft_shadow(mdc, &tip_rect, R_PILL, 0.6);
+            soft_shadow(mdc, &tip_rect, R_PILL, 0.6, &cur_clip);
             round_fill(mdc, &tip_rect, R_PILL, C_DARK);
             let mut tr = tip_rect;
             tr.left += 14;
@@ -2665,7 +2692,7 @@ unsafe fn paint(hwnd: HWND) {
                 right: bx + tw,
                 bottom: 66,
             };
-            soft_shadow(mdc, &br, R_PILL, 0.8);
+            soft_shadow(mdc, &br, R_PILL, 0.8, &cur_clip);
             round_fill(mdc, &br, R_PILL, if ok { C_DARK } else { C_RED });
             let gp = RECT {
                 left: br.left + 18,
@@ -2759,15 +2786,16 @@ unsafe fn button(
     primary: bool,
     hover: f32,
     press: f32,
+    clip: &RECT,
 ) {
     let h = hover.clamp(0.0, 1.0);
     let r = &scale_rect(r, press);
     if primary {
-        soft_shadow(hdc, r, R_BTN, 0.7 + 0.3 * h);
+        soft_shadow(hdc, r, R_BTN, 0.7 + 0.3 * h, clip);
         round_fill(hdc, r, R_BTN, mix_color(C_BLUE, C_BLUE_HOVER, h));
         text(hdc, font, label, r, C_CARD, true, true);
     } else {
-        soft_shadow(hdc, r, R_BTN, 0.45);
+        soft_shadow(hdc, r, R_BTN, 0.45, clip);
         round_fill(hdc, r, R_BTN, mix_color(C_CARD, C_CARD_HOVER, h));
         text(hdc, font, label, r, C_TEXT, true, true);
     }
@@ -3959,6 +3987,277 @@ mod tests {
     }
 
     #[test]
+    fn grid_clip_bounds_gdi_and_gdiplus() {
+        unsafe {
+            let scr = GetDC(std::ptr::null_mut());
+            // 32bpp DIBSection 内存 DC，便于精确回读像素
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = 400;
+            bmi.bmiHeader.biHeight = -900;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mdc = CreateCompatibleDC(scr);
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let prev_bmp = SelectObject(mdc, bmp as HGDIOBJ);
+            let _gfx = GfxGuard::new(mdc).expect("gdiplus");
+
+            let page = RECT { left: 0, top: 0, right: 400, bottom: 900 };
+            let dirty = page;
+            IntersectClipRect(mdc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+            if let Some(g) = active_gfx() {
+                GdipSetClipRectI(g, dirty.left, dirty.top, 400, 900, CombineModeReplace);
+            }
+            if let Some(br) = cached_brush(C_PAGE) {
+                FillRect(mdc, &dirty, br as HBRUSH);
+            }
+
+            let l = compute_layout(1066, 900, 20, 0, false, false, 0);
+            let grid = l.grid; // top ~460, bottom ~844
+            let grid_saved_dc = SaveDC(mdc);
+            let mut g_state: u32 = 0;
+            let has_g_state = if let Some(g) = active_gfx() {
+                GdipSaveGraphics(g, &mut g_state) == 0
+            } else { false };
+
+            IntersectClipRect(mdc, grid.left, grid.top, grid.right, grid.bottom);
+            if let Some(g) = active_gfx() {
+                GdipSetClipRectI(g, grid.left, grid.top, grid.right - grid.left, grid.bottom - grid.top, CombineModeIntersect);
+            }
+
+            // 纯蓝缩略图（BGRA：B=255,G=0,R=0,A=255）
+            let tw = 220u32;
+            let th = 220u32;
+            let mut blue = Vec::new();
+            for _ in 0..(tw * th) { blue.extend_from_slice(&[255, 0, 0, 255]); }
+
+            // 画第一行正常卡片 + 第二行底部超出 grid.bottom 的卡片
+            for i in 0..8 {
+                let card = l.card_rect(i);
+                soft_shadow(mdc, &card, R_CARD, 0.85, &grid);
+                round_fill(mdc, &card, R_CARD, C_CARD);
+                let ta = RECT { left: card.left + 8, top: card.top + 10, right: card.right - 8, bottom: card.bottom - 52 };
+                let ix = (ta.left + ta.right - tw as i32) / 2;
+                let iy = (ta.top + ta.bottom - th as i32) / 2;
+                let tc = intersect_rects(&ta, &grid);
+                draw_bitmap(mdc, &tc, ix, iy, tw as i32, th as i32, tw, th, &blue);
+            }
+
+            RestoreDC(mdc, grid_saved_dc);
+            if has_g_state {
+                if let Some(g) = active_gfx() { GdipRestoreGraphics(g, g_state); }
+            }
+            drop(_gfx);
+            GdiFlush();
+
+            // 扫描 grid.bottom + 4 以下（在 dir_box 上方）是否有蓝色缩略图像素
+            let buf = std::slice::from_raw_parts(bits as *const u8, 400 * 900 * 4);
+            let mut blue_below = 0;
+            let mut first_y = -1;
+            for y in (grid.bottom + 4)..890 {
+                for x in 0..400 {
+                    let o = ((y * 400 + x) * 4) as usize;
+                    if buf[o] == 255 && buf[o + 1] == 0 && buf[o + 2] == 0 {
+                        blue_below += 1;
+                        if first_y < 0 { first_y = y; }
+                    }
+                }
+            }
+            // 同时检查 grid 内确实有蓝色像素被画出（证明测试真的执行了绘制）
+            let mut blue_inside = 0;
+            for y in (grid.top + 4)..grid.bottom {
+                for x in 0..400 {
+                    let o = ((y * 400 + x) * 4) as usize;
+                    if buf[o] == 255 && buf[o + 1] == 0 && buf[o + 2] == 0 { blue_inside += 1; }
+                }
+            }
+            SelectObject(mdc, prev_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mdc);
+            ReleaseDC(std::ptr::null_mut(), scr);
+            println!("GRID CLIP CHECK: grid.top={} bottom={} blue_inside={blue_inside} blue_below_grid_bottom={blue_below} first_below_y={first_y}", grid.top, grid.bottom);
+            assert!(blue_inside > 1000, "绘制未发生（测试无效）");
+            assert_eq!(blue_below, 0, "缩略图穿透了网格底部裁剪！first_below_y={first_y}");
+        }
+    }
+
+    /// 差分渲染回归测试：多步局部重绘（按钮/卡片/目录框悬停、滚轮滚动）累积的后缓冲，
+    /// 必须与相同状态下的全量重绘逐像素一致（防止局部重绘残留、越界或与全量状态不一致）。
+    #[test]
+    fn localized_repaint_matches_full_repaint() {
+        unsafe fn capture_dib(back_dc: HDC, w: i32, h: i32) -> Vec<u8> {
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let tmp_dc = CreateCompatibleDC(back_dc);
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(tmp_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let prev = SelectObject(tmp_dc, bmp as HGDIOBJ);
+            BitBlt(tmp_dc, 0, 0, w, h, back_dc, 0, 0, SRCCOPY);
+            let slice = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+            SelectObject(tmp_dc, prev);
+            DeleteObject(bmp);
+            DeleteDC(tmp_dc);
+            slice
+        }
+
+        unsafe {
+            use std::time::Duration;
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("WapngDiffBenchWindow");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                cbClsExtra: 0, cbWndExtra: 0, hInstance: hinst,
+                hIcon: std::ptr::null_mut(), hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(), lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0, class_name.as_ptr(), class_name.as_ptr(), WS_OVERLAPPEDWINDOW,
+                0, 0, 1240, 940, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+
+            {
+                let mut st = app().lock().unwrap();
+                st.reset();
+                for i in 0..87 {
+                    let w = 1200u32;
+                    let h = 900u32;
+                    let mut rgba = vec![0u8; (w * h * 4) as usize];
+                    let col = [[230u8, 40, 40], [30, 170, 50], [40, 90, 230], [230, 180, 20]][i % 4];
+                    for (px_i, px) in rgba.chunks_exact_mut(4).enumerate() {
+                        let px_x = px_i % w as usize;
+                        let px_y = px_i / w as usize;
+                        let c = if px_x / 30 == px_y / 30 { [255, 255, 255] } else { col };
+                        px.copy_from_slice(&[c[0], c[1], c[2], 255]);
+                    }
+                    let (tw, th, thumb) = make_thumb(&rgba, w, h);
+                    st.frames.push(Frame {
+                        no: (i + 1) as u32, delay_ms: 0, w, h,
+                        rgba: Arc::from(rgba), thumb, tw, th, sel: i % 3 == 0,
+                    });
+                }
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            UpdateWindow(hwnd);
+
+            let (cw, ch) = client_size(hwnd);
+            let rounds_list = [0i32, 900, 1800, 2700];
+            let actions = [
+                Action::None, Action::SelectAll, Action::SelectNone, Action::Download,
+                Action::Zip, Action::Combo, Action::DirBox, Action::Card(0), Action::Card(4),
+            ];
+            let mut seed: u64 = 12345;
+            let mut bad_cases = 0;
+
+            for &base_scroll in &rounds_list {
+                {
+                    let mut st = app().lock().unwrap();
+                    st.scroll = base_scroll;
+                    st.combo_open = false;
+                    st.dir_menu_open = false;
+                    st.bubble = None;
+                    st.hover_action = Action::None;
+                    st.leave_action = Action::None;
+                    st.press_action = Action::None;
+                    st.hover_dir_box = false;
+                    st.hover_dir_item = None;
+                    st.hover_dir_delete = None;
+                    st.hover_dir_pick = false;
+                    st.set_hover(Action::None);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                UpdateWindow(hwnd);
+
+                for _step in 0..30 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let act = actions[((seed >> 32) as usize) % actions.len()];
+                    let (mx, my) = {
+                        let st = app().lock().unwrap();
+                        match rect_for_action(&st.layout, act) {
+                            Some(r) => ((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+                            None => (30, 300),
+                        }
+                    };
+                    SendMessageW(hwnd, WM_MOUSEMOVE, 0, (((my & 0xFFFF) as LPARAM) << 16) | ((mx & 0xFFFF) as LPARAM));
+                    UpdateWindow(hwnd);
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if (seed >> 32) % 3 == 0 {
+                        let delta: u16 = if (seed >> 40) % 2 == 0 { 120 } else { (-120i16) as u16 };
+                        SendMessageW(hwnd, WM_MOUSEWHEEL, (delta as WPARAM) << 16, 0);
+                        UpdateWindow(hwnd);
+                    }
+                }
+
+                // 固定 hover 到稳态后执行最后一次局部重绘
+                let (la, leave_old, press_old, la_l) = {
+                    let mut st = app().lock().unwrap();
+                    if st.hover_action != Action::None {
+                        st.hover_since = Instant::now() - Duration::from_secs(5);
+                    }
+                    let leave_old = st.leave_action;
+                    let press_old = st.press_action;
+                    st.leave_action = Action::None;
+                    st.press_action = Action::None;
+                    (st.hover_action, leave_old, press_old, st.layout.clone())
+                };
+                invalidate_actions(hwnd, &la_l, &[la, leave_old, press_old]);
+                UpdateWindow(hwnd);
+
+                let buf_partial = {
+                    let st = app().lock().unwrap();
+                    capture_dib(st.back.as_ref().unwrap().dc(), cw, ch)
+                };
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                UpdateWindow(hwnd);
+                let buf_full = {
+                    let st = app().lock().unwrap();
+                    capture_dib(st.back.as_ref().unwrap().dc(), cw, ch)
+                };
+
+                let mut diff = 0i32;
+                let (mut x0, mut y0, mut x1, mut y1) = (cw, ch, 0, 0);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let o = ((y * cw + x) * 4) as usize;
+                        let d = (buf_partial[o] as i32 - buf_full[o] as i32).abs().max(
+                            (buf_partial[o + 1] as i32 - buf_full[o + 1] as i32).abs().max(
+                                (buf_partial[o + 2] as i32 - buf_full[o + 2] as i32).abs()
+                            )
+                        );
+                        if d > 16 {
+                            diff += 1;
+                            x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
+                        }
+                    }
+                }
+                if diff > 0 {
+                    bad_cases += 1;
+                }
+            }
+
+            {
+                let mut st = app().lock().unwrap();
+                st.reset();
+                st.set_hover(Action::None);
+            }
+            DestroyWindow(hwnd);
+            assert_eq!(bad_cases, 0, "局部重绘累积结果与同状态全量重绘不一致（存在残留或错绘）");
+        }
+    }
+
+   #[test]
     fn rect_for_action_maps_controls() {
         let l = compute_layout(1240, 940, 12, 0, false, false, 0);
         assert!(rect_for_action(&l, Action::None).is_none());
